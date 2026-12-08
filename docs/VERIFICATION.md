@@ -2,6 +2,7 @@
 
 ## 0.6.1 Stable — 2026-12-08
 
+- Published as stable/latest v0.6.1. Anonymous updater and actual GitHub ZIP download/digest validation pass in both Blender 5.3.0 and 4.2.14. Asset SHA256 matches the tested package.
 - 266 Python tests: pass, one privilege-dependent skip. C# prepared-cache tests: 41 assertions on each of .NET Framework 4.8, .NET 8 and .NET 10; protocol assertions: 275 / 271 / 271. All six worker variants compile. Frozen loader files and registration remain unchanged.
 - Isolated Blender 5.3.0 and 4.2.14: installation/enabling of the actual ZIP, controller/import cleanup, cross-scene worker ownership, unverified dependencies, scene lifecycle, hidden owned security-window recognition, and actual 0.6.0 → 0.6.1 → 0.6.0 updater transitions pass. Source workflow checks also cover selective exports, local reimport and unpacked texture preservation in 5.3.
 - Native Revit 2027: copied 2023 model, full catalog 59,924 elements. First preparation/scan 379.55 seconds; cached repeats 28.43 and 27.19 seconds. Eight selected elements exported and imported through actual USD/Blender; this is not a full-model Blender import benchmark. Source SHA256 unchanged. Final worker SHA256: a953a3585516f3eeb04a936db7f4d37a2ac43390b52c81e119b426694a5f67dc. Final native process exits 0 after authenticated API shutdown; test deadline increased because 15 seconds could be insufficient.
