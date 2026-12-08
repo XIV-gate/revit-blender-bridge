@@ -6,7 +6,7 @@ Package location: `runtime/revit/<worker-key>/0.3.0/XIVgate.RevitBridge.Worker.d
 Build with `build.ps1 -OutputDir <existing-approved-directory> -WorkerKey <key>
 -ReferencesRoot <prepared-cache>`. The default key remains `2027` and uses its
 installed SDK. `-RevitDir` can supply real same-major API assemblies explicitly;
-the build rejects a mismatching SDK major. The script uses the installed .NET 10
+the build rejects a mismatching Revit SDK major. The script uses the installed .NET SDK 10 or newer
 compiler, an external response file, and the selected framework reference set.
 No repository build caches, Autodesk DLL redistribution, profile registration,
 or host launch occur. `prepare_refs.py <existing-approved-cache>` downloads and

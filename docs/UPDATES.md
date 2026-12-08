@@ -2,7 +2,7 @@
 
 The module ID `xivgate_revit_bridge`, scene properties and Revit add-in identity
 remain unchanged for compatibility with 0.1. Display branding is AGR Revit Bridge.
-The primary host is Blender 5.2; Blender 4.2 compatibility is retained.
+The primary host is Blender 5.3.0; Blender 4.2 compatibility is retained.
 
 ## Release contract
 
@@ -78,7 +78,7 @@ No public license is added automatically.
 
 `main` carries stable releases; `early-access` carries experimental changes.
 GitHub prerelease flags, not branch names, determine the Blender channel.
-0.3.0 remains latest stable while 0.3.1/0.3.2 test builds are prereleases.
+0.6.0 is the latest stable release; historical 0.5.1–0.5.9 builds remain prereleases.
 A tested build can be promoted deliberately by changing its release status;
 never replace an existing published ZIP with different bytes under the same version.
 
@@ -87,7 +87,7 @@ never replace an existing published ZIP with different bytes under the same vers
 
 0.4.0 is the unified stable release with all current features. Patches 0.4.1,
 0.4.2 and later are published as Early Access / GitHub prereleases. After fixes
-are verified, the next stable release is 0.5.0. main represents the stable product;
+are verified, a new minor version becomes stable (currently 0.6.0). main represents the stable product;
 early-access starts from the same baseline and carries the next prerelease work.
 An Early Access release must not replace GitHub latest stable. Historical released
 ZIPs remain immutable; releases/latest is the normal user download entry point.
