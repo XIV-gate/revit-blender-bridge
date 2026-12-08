@@ -1,7 +1,8 @@
 function Get-WorkerConfiguration {
     param([string]$WorkerKey, [string]$ReferencesRoot, [string]$DotnetRoot, [string]$FrameworkRoot)
-    $sdk = Get-ChildItem -LiteralPath (Join-Path $DotnetRoot 'sdk') -Directory | Where-Object Name -Like '10.*' | Sort-Object Name -Descending | Select-Object -First 1
-    if (!$sdk) { throw '.NET 10 SDK compiler required.' }
+    # Compiler tooling may be newer; reference assemblies below keep the target runtime fixed.
+    $sdk = Get-ChildItem -LiteralPath (Join-Path $DotnetRoot 'sdk') -Directory | Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' -and [int]($_.Name.Split('.')[0]) -ge 10 } | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+    if (!$sdk) { throw '.NET SDK 10 or newer compiler required.' }
     $dependencies = @()
     $compileArguments = @()
     if ($WorkerKey -eq '2024') {
