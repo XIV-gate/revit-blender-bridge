@@ -22,8 +22,11 @@ try:
     assert control
     assert pending_trust_dialog(os.getpid())
     assert not pending_trust_dialog(0)
-    user.SetWindowTextW(control, 'OtherVendor.dll')
+    user.SetWindowTextW(control, '')
+    assert pending_trust_dialog(os.getpid()), 'Security caption must work without readable WPF controls'
+    user.SetWindowTextW(window, 'Autodesk Revit')
     assert not pending_trust_dialog(os.getpid())
+    user.SetWindowTextW(window, 'Security - Unsigned Add-In')
     user.SetWindowTextW(control, 'XIVgate.RevitBridge.Loader.dll')
     user.SetWindowTextW(window, 'Безопасность — Надстройка без подписи')
     assert pending_trust_dialog(os.getpid())

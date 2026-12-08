@@ -91,3 +91,7 @@ are verified, a new minor version becomes stable (currently 0.6.0). main represe
 early-access starts from the same baseline and carries the next prerelease work.
 An Early Access release must not replace GitHub latest stable. Historical released
 ZIPs remain immutable; releases/latest is the normal user download entry point.
+
+## Stable 0.6.1
+
+Published as a normal stable release (prerelease=false), latest. Frozen loader bytes and path remain unchanged; only versioned workers change. Revit receives graceful shutdown after successful native imports before scratch cleanup.

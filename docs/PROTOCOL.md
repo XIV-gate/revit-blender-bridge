@@ -48,3 +48,7 @@ replaces it with a uniquely named backup of the actually displaced file, and
 checks that backup hash. Concurrent pathname replacement restores/preserves the
 concurrent content; locked backups are reported rather than silently deleted.
 Automatic Blender cleanup requires successful import, shutdown ACK and exit 0.
+
+## Prepared cache policies (0.6.1)
+
+Policy 1 retains independent legacy snapshots. Policy 2 verifies local dependency fingerprints and source identity. Policy 3 retains upgraded recovery snapshots with unverifiable dependencies; it is never an automatic cache hit. `source.dependencies`, `dependencies_verified` and `preserve_prepared_input` describe reuse eligibility and preservation fallback. Cleanup requires explicit empty-string fallback metadata; unknown metadata preserves input. Publication/pruning is serialized per cache root. Only fully validated, same-source, same-Revit-build snapshots are pruned.

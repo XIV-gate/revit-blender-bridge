@@ -180,6 +180,9 @@ class Runtime:
         self.snapshot_selection_override = None
         self.conversion_remote_report = None
         self.cleanup_root = None
+        self.cleanup_request = None
+        self.worker_scene_uid = None
+        self.conversion_session_id = None
 
 
 STATE = Runtime()
@@ -390,7 +393,7 @@ def begin_scan(scene, *, auto_import=False):
     props.scope_kind = props.scope_id = props.scope_label = ''
     props.selection_filter = 'all'
     props.catalog_source = ''
-    if STATE.session and (STATE.session.directory.parent != cache or STATE.scene != scene):
+    if STATE.session and (STATE.session.directory.parent != cache or getattr(STATE, 'worker_scene_uid', None) != scene.session_uid):
         STATE.stop()
         STATE.scene = scene
     if STATE.worker is None or STATE.worker.poll() is not None:
@@ -401,6 +404,7 @@ def begin_scan(scene, *, auto_import=False):
     STATE.action = 'scan'
     STATE.started = time.monotonic()
     STATE.trust_pending = False
+    STATE.trust_notified = False
     STATE.last_trust_check = 0
     props.job_directory = str(STATE.session.directory)
     _message('STARTING', 'Запуск локального Revit и чтение рабочей копии…', busy=True, progress=0)
@@ -408,6 +412,7 @@ def begin_scan(scene, *, auto_import=False):
         STATE.worker.start(str(exe), STATE.session.directory, STATE.session.token,
                            extra_env={**worker_environment, 'XIVGATE_RBB_SESSION_ID': STATE.session.session_id})
         STATE.worker_exe = os.path.normcase(str(exe.resolve()))
+        STATE.worker_scene_uid = scene.session_uid
     _timer_start()
 
 
@@ -421,6 +426,11 @@ def _load_catalog(path):
     provenance = catalog.get('source', {})
     props.catalog_preparation_options = preparation_key(props)
     props.catalog_revision = provenance.get('prepared_sha256') or provenance.get('sha256') or STATE.scanned_source_hash
+    props.catalog_dependencies_json = json.dumps(provenance.get('dependencies', []), sort_keys=True)
+    props.catalog_dependencies_verified = provenance.get('dependencies_verified', True) is True
+    if provenance.get('dependencies'):
+        import hashlib
+        props.catalog_revision = hashlib.sha256((props.catalog_revision + props.catalog_dependencies_json).encode()).hexdigest()
     props.prepared_copy_date = provenance.get('prepared_utc', '')[:19].replace('T', ' ')
     props.prepared_copy_stale = bool(provenance.get('used_prepared_cache') and provenance.get('prepared_source_sha256')
         and provenance['prepared_source_sha256'] != provenance.get('sha256') and provenance.get('prepared_sha256') != provenance.get('sha256'))
@@ -459,10 +469,10 @@ def _load_catalog(path):
     _message('READY', f'Модель прочитана: {len(props.elements)} элементов. Отметьте нужное.', progress=1)
     if STATE.auto_import:
         STATE.auto_import = False
-        begin_export(STATE.scene, force_refresh=STATE.force_refresh)
+        begin_export(STATE.scene, force_refresh=STATE.force_refresh, _dependency_retry=True)
 
 
-def begin_export(scene, *, force_refresh=False):
+def begin_export(scene, *, force_refresh=False, _dependency_retry=False):
     props = scene.xivgate_revit_bridge
     if MAINTENANCE or props.busy or STATE.action is not None:
         raise RuntimeError('Текущее задание ещё не завершено')
@@ -472,6 +482,16 @@ def begin_export(scene, *, force_refresh=False):
     if source != Path(props.catalog_source):
         raise ValueError('Файл RVT изменён в панели; сначала получите новый список')
     if props.catalog_preparation_options and props.catalog_preparation_options != preparation_key(props):
+        begin_scan(scene, auto_import=True)
+        return
+    from .core.model_lifecycle import dependencies_current
+    try:
+        dependencies = json.loads(props.catalog_dependencies_json) if props.catalog_dependencies_json else None
+    except (ValueError, TypeError):
+        dependencies = None
+    if props.catalog_dependencies_verified and not dependencies_current(dependencies):
+        if _dependency_retry:
+            raise RuntimeError('Внешние файлы меняются во время подготовки. Дождитесь окончания их записи и повторите импорт.')
         begin_scan(scene, auto_import=True)
         return
     ids = selected_ids(props)
@@ -506,7 +526,7 @@ def begin_export(scene, *, force_refresh=False):
                             'center_model': props.center_model, 'instance_tolerance_mm': props.instance_tolerance_mm,
                             'use_revit_instances': props.use_revit_instances,
                             'filter_remote_geometry': props.filter_remote_geometry}
-    same_context = props.import_id and props.import_context_json == STATE.pending_context
+    same_context = props.catalog_dependencies_verified and props.import_id and props.import_context_json == STATE.pending_context
     if not force_refresh and same_context:
         from .blender_import import apply_selection, OWNER, ROOT_FLAG, AVAILABLE_IDS, SELECTION
         with bpy.context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
@@ -528,7 +548,7 @@ def begin_export(scene, *, force_refresh=False):
                 pass  # Unknown metadata requires a complete source refresh.
     from .workflow import cache_root
     from .core.export_cache import export_signature, lookup_export
-    if (not force_refresh and props.import_id
+    if (not force_refresh and props.import_id and props.catalog_dependencies_verified
             and props.import_snapshot_context_json == STATE.pending_snapshot_context
             and props.import_manifest_path):
         from .core.export_cache import lookup_snapshot, snapshot_subset_compatible
@@ -559,7 +579,7 @@ def begin_export(scene, *, force_refresh=False):
     STATE.cache_index = cache_root(props) / 'last_export.json'
     STATE.cache_signature = export_signature(source, ids, props.detail_level, key, '.'.join(map(str, bl_info['version'])), curve_detail=props.curve_detail)
     STATE.cache_signature = hashlib.sha256((STATE.cache_signature + preparation_key(props) + props.catalog_revision).encode()).hexdigest()
-    if not force_refresh and STATE.delta_ids is None and props.reuse_export_cache:
+    if not force_refresh and STATE.delta_ids is None and props.reuse_export_cache and props.catalog_dependencies_verified:
         manifest = lookup_export(STATE.cache_index, STATE.cache_signature)
         if manifest is not None:
             STATE.scene = scene
@@ -568,7 +588,7 @@ def begin_export(scene, *, force_refresh=False):
             _timer_start()
             return
     if (STATE.session is None or STATE.worker is None or STATE.worker.poll() is not None
-            or STATE.scene != scene or STATE.session.source_path != props.catalog_source
+            or getattr(STATE, 'worker_scene_uid', None) != scene.session_uid or STATE.session.source_path != props.catalog_source
             or STATE.worker_exe != os.path.normcase(str(Path(bpy.path.abspath(props.revit_exe)).resolve()))
             or STATE.session.directory.parent != cache_root(props)
             or STATE.scanned_source_hash != source_hash):
@@ -586,6 +606,9 @@ def begin_export(scene, *, force_refresh=False):
 
 def _start_conversion(manifest):
     manifest = _within_job(manifest)
+    STATE.conversion_session_id = (STATE.session.session_id if STATE.session is not None
+        and manifest.is_relative_to(STATE.session.directory)
+        and getattr(STATE, 'worker_scene_uid', None) == STATE.scene.session_uid else None)
     STATE.conversion_manifest = manifest
     STATE.conversion_remote_report = None
     target = manifest.with_name('scene.usdc')
@@ -692,18 +715,33 @@ def _apply_import():
              if STATE.pending_options.get('import_mode')=='FAMILY' else
              f"Импортировано: {result['placements']} объектов, {result['prototypes']} сеток.")
     _message('DONE', summary, progress=1)
-    if not props.keep_temporary_data:
-        from .workflow import cache_root, prepare_automatic_cleanup, finish_automatic_cleanup
-        root = cache_root(props)
+    if (STATE.session is not None and getattr(STATE, 'conversion_session_id', None) == STATE.session.session_id):
+        from .core.jobs import atomic_write_json, job_identity
+        from .core.cache_management import IMPORTED_MARKER
+        from .workflow import cache_root, prepare_automatic_cleanup
         try:
-            prepare_automatic_cleanup(STATE.scene, root)
-            if STATE.worker is not None and STATE.worker.poll() is None and STATE.session:
-                STATE.cleanup_root, STATE.cleanup_summary = root, summary
+            atomic_write_json(STATE.session.directory / IMPORTED_MARKER, job_identity(STATE.session.session_id))
+            if not props.keep_temporary_data:
+                prepare_automatic_cleanup(STATE.scene, cache_root(props))
+            if STATE.worker is not None and STATE.worker.poll() is None:
+                protected_input = []
+                if props.keep_temporary_data:
+                    native_source = (read_json(STATE.conversion_manifest) or {}).get('source')
+                    fallback = native_source.get('preserve_prepared_input') if isinstance(native_source, dict) else None
+                    if not isinstance(fallback, str) or fallback != '':
+                        # A failed publication must never discard the sole upgraded model.
+                        # Protect the whole owned input tree on malformed/unavailable metadata.
+                        protected_input.append(STATE.session.directory / 'input')
+                        _warnings(raw_values(props.warnings) + ['Готовая рабочая копия RVT оставлена в input: публикация повторного кэша не подтверждена.'])
                 request = STATE.session.request('shutdown')
+                STATE.cleanup_protected_input = protected_input
+                STATE.cleanup_root, STATE.cleanup_summary = cache_root(props), summary
+                STATE.cleanup_keep = props.keep_temporary_data
+                STATE.cleanup_request = (STATE.session.session_id, request['request_id'])
                 STATE.request_id = request['request_id']
                 STATE.action, STATE.started = 'shutdown', time.monotonic()
-                _message('CLOSING', 'Импорт завершён; закрытие Revit перед очисткой временных данных', busy=True)
-            else:
+                _message('CLOSING', 'Импорт завершён; закрытие рабочего Revit и очистка временных копий', busy=True)
+            elif not props.keep_temporary_data:
                 _warnings(raw_values(props.warnings) + ['Временные файлы сохранены: штатное завершение Revit не подтверждено.'])
         except (OSError, ValueError, RuntimeError) as error:
             _warnings(raw_values(props.warnings) + ['Импорт сохранён; временные файлы оставлены: ' + str(error)])
@@ -734,21 +772,32 @@ def tick():
             if STATE.worker.poll() is not None:
                 response = response or STATE.session.read_response(STATE.request_id)
                 if response is None or not response.get('success') or STATE.worker.poll() != 0:
-                    raise RuntimeError('Штатное завершение Revit не подтверждено. Временные данные и диагностика сохранены.')
-                cleanup_root, cleanup_summary = STATE.cleanup_root, STATE.cleanup_summary
+                    raise RuntimeError('Импорт сохранён. Штатное завершение Revit не подтверждено (код ' + str(STATE.worker.poll()) + '); очистка пропущена, временные данные и диагностика сохранены.')
+                auto_cleanup = getattr(STATE, 'cleanup_request', None) == (STATE.session.session_id, STATE.request_id)
+                cleanup_root = STATE.cleanup_root if auto_cleanup else None
+                cleanup_summary = STATE.cleanup_summary
+                cleanup_job = STATE.session.directory
+                cleanup_keep = getattr(STATE, 'cleanup_keep', False)
+                protected_input = getattr(STATE, 'cleanup_protected_input', [])
                 STATE.action = None
                 STATE.stop()
                 if cleanup_root is not None:
                     from .workflow import finish_automatic_cleanup
-                    result = finish_automatic_cleanup(STATE.scene, cleanup_root)
+                    from .core.cache_management import compact_finished_job
+                    result = compact_finished_job(cleanup_job, protected_paths=protected_input + [Path(os.path.abspath(value)) for value in bpy.utils.blend_paths(absolute=True, packed=False, local=False)])
+                    if not result.get('eligible'):
+                        result['errors'].append('Не подтверждены маркеры завершённого импорта; временные файлы оставлены.')
+                    if not cleanup_keep and result.get('eligible') and not result['errors']:
+                        full = finish_automatic_cleanup(STATE.scene, cleanup_root)
+                        result['errors'].extend(full['errors'])
                     if result['errors']:
                         _warnings(raw_values(STATE.props.warnings) + ['Очистка: ' + error for error in result['errors']])
                     _message('DONE', cleanup_summary, progress=1)
                 else:
                     _message('IDLE', 'Рабочая копия Revit закрыта. Результат импорта сохранён.')
                 return None
-            if time.monotonic() - STATE.started > 30:
-                raise RuntimeError('Revit не завершил штатный выход за 30 секунд. Процесс оставлен открытым; используйте «Показать Revit».')
+            if time.monotonic() - STATE.started > 60:
+                raise RuntimeError('Revit не завершил штатный выход за 60 секунд. Процесс оставлен открытым; используйте «Показать Revit».')
             return 0.25
         if STATE.action == 'convert':
             code = STATE.converter.poll()
@@ -800,7 +849,18 @@ def tick():
             STATE.last_trust_check = now
             STATE.trust_pending = pending_trust_dialog(STATE.worker.pid)
         if getattr(STATE, 'trust_pending', False):
-            _message('REQUIRES_ACTION', 'Revit ждёт разрешения загрузить AGR. Нажмите «Показать Revit» и выберите «Всегда загружать». До подтверждения импорт не начнётся.', busy=True, timing_stage='trust_confirmation')
+            _message('REQUIRES_ACTION', 'Revit ждёт подтверждения загрузки надстройки. Нажмите «Показать Revit». Для загрузчика AGR Revit Bridge выберите «Всегда загружать». До ответа импорт не начнётся.', busy=True, timing_stage='trust_confirmation')
+            if not getattr(STATE, 'trust_notified', False):
+                STATE.trust_notified = True
+                if not bpy.app.background:
+                    def draw_notice(menu, context):
+                        menu.layout.label(text='Revit ждёт подтверждения загрузки надстройки.', icon='ERROR')
+                        menu.layout.label(text='Для загрузчика AGR выберите «Всегда загружать».')
+                        menu.layout.operator('xivgate_rbb.show_worker', text='Показать Revit', icon='WINDOW')
+                    try:
+                        bpy.context.window_manager.popup_menu(draw_notice, title='Импорт ожидает ответа в Revit', icon='ERROR')
+                    except RuntimeError:
+                        pass  # Persistent panel warning remains if a popup context is unavailable.
             return .25
         status = STATE.session.read_status()
         if status:
@@ -808,10 +868,13 @@ def tick():
             allowed = {'OPENING': 'SCANNING', 'SCANNING': 'SCANNING', 'EXPORTING': 'EXPORTING',
                        'DETACHING': 'SCANNING', 'NORMALIZING': 'SCANNING', 'REFERENCES': 'SCANNING',
                        'REQUIRES_ACTION': 'REQUIRES_ACTION', 'STARTING': 'STARTING'}
-            _message(allowed.get(name, STATE.props.status), str(status.get('message', 'Обработка модели…')),
-                     busy=True, progress=status.get('progress', STATE.props.progress), timing_stage=name.lower() or 'worker')
-        elif time.monotonic() - STATE.started > 45:
-            _message('STARTING', 'Revit запускается. Если появилось окно доверия к XIVgate, нажмите «Показать Revit» и выберите «Всегда загружать». До подтверждения импорт не начнётся.', busy=True)
+            if name == 'STARTING' and time.monotonic() - STATE.started > 15:
+                _message('STARTUP_CHECK', 'Проверьте окно Revit: запуск может ожидать подтверждения загрузки надстройки. Для загрузчика AGR выберите «Всегда загружать», если появился запрос.', busy=True)
+            else:
+                _message(allowed.get(name, STATE.props.status), str(status.get('message', 'Обработка модели…')),
+                         busy=True, progress=status.get('progress', STATE.props.progress), timing_stage=name.lower() or 'worker')
+        elif time.monotonic() - STATE.started > 15:
+            _message('STARTUP_CHECK', 'Проверьте окно Revit: запуск может ожидать разрешения загрузки надстройки. Нажмите «Показать Revit»; для загрузчика AGR выберите «Всегда загружать», если появился запрос.', busy=True)
         if STATE.worker.poll() is not None:
             raise RuntimeError('Процесс Revit завершился до получения ответа. Журнал: ' + str(STATE.session.directory))
         return 0.25
@@ -822,6 +885,8 @@ def tick():
             except ReferenceError:
                 pass
         STATE.action = None
+        STATE.cleanup_root = None
+        STATE.cleanup_request = None
         STATE.force_refresh = False
         STATE.force_scan_done = False
         return None
@@ -833,6 +898,8 @@ def cancel(scene=None):
             and STATE.worker is not None and STATE.worker.poll() is None):
         # An idle worker can exit through Revit's normal API path. In particular,
         # do not interrupt persistence of the user's first Always Load decision.
+        STATE.cleanup_root = None
+        STATE.cleanup_request = None
         request = STATE.session.request('shutdown')
         STATE.request_id = request['request_id']
         STATE.action = 'shutdown'

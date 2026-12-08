@@ -257,3 +257,90 @@ def clear_completed(root, active_directory=None, protected_directories=()):
         except (OSError, ValueError, TypeError, UnicodeError) as error:
             result['errors'].append(str(directory) + ': ' + str(error))
     return result
+
+
+IMPORTED_MARKER = '.agr_revit_bridge_imported.json'
+
+
+def _scratch_plan(root, directory):
+    """Never traverse Revit's AdskCRS junctions into shared ProgramData."""
+    directory = _guard(directory)
+    files, directories, total = [], [], 0
+    pending = [directory]
+    while pending:
+        path = pending.pop()
+        _guard(path.parent)
+        if not path.is_relative_to(directory): raise ValueError('Временный путь вышел за пределы задания')
+        details = path.lstat()
+        reparse = getattr(details, 'st_file_attributes', 0) & 0x400
+        if stat.S_ISLNK(details.st_mode) or reparse:
+            if path == directory or (reparse and getattr(details, 'st_reparse_tag', 0) not in (0xA0000003, 0xA000000C)):
+                raise ValueError('Неизвестный тип ссылки во временных данных')
+            files.append(path)  # unlink this entry only, never inspect its target
+        elif stat.S_ISDIR(details.st_mode):
+            directories.append(path)
+            pending.extend(path.iterdir())
+        elif stat.S_ISREG(details.st_mode):
+            files.append(path)
+            total += details.st_size
+        else:
+            raise ValueError('Специальный файл во временных данных')
+    return files, sorted(directories, key=lambda path: len(path.parts), reverse=True), total
+
+
+def _remove_scratch(root, directory, plan):
+    files, directories, _ = plan
+    for path in files:
+        _guard(path.parent)
+        if not path.is_relative_to(directory): raise ValueError('Временный файл вне своего каталога')
+        try: details = path.lstat()
+        except FileNotFoundError: continue
+        # Windows rmdir on a directory junction removes the link, not its target.
+        if (getattr(details, 'st_file_attributes', 0) & 0x400) and (getattr(details, 'st_file_attributes', 0) & 0x10):
+            os.rmdir(path)
+        else:
+            path.unlink()
+    for path in directories:
+        _guard(path)
+        if not path.is_relative_to(directory): raise ValueError('Временный каталог вне своего корня')
+        try: path.rmdir()
+        except FileNotFoundError: pass
+
+
+def compact_finished_job(directory, protected_paths=()):
+    """Keep reusable outputs/reports; discard only finished job-owned scratch trees."""
+    directory = _guard(directory)
+    root = directory.parent
+    result = {'deleted_bytes': 0, 'errors': [], 'eligible': False}
+    if not _owned(root, directory, finished=True) or not _marker(directory / IMPORTED_MARKER, directory.name):
+        return result
+    result['eligible'] = True
+    # References are not deletion targets: compare lexical paths without touching
+    # network drives or following a texture's symlink into an external library.
+    protected = tuple(Path(os.path.abspath(path)) for path in protected_paths)
+    candidates = []
+    # Preflight every candidate before deleting anything. Root-level unknown files,
+    # reusable output, prepared_models and diagnostics are deliberately untouched.
+    try:
+        for name in ('input', 'tmp'):
+            path = _guard(directory / name)
+            if path.exists() and not _protected(path, protected):
+                plan = _scratch_plan(root, path)
+                candidates.append((path, plan))
+    except (OSError, ValueError) as error:
+        result['errors'].append(str(error))
+        return result
+    for path, plan in candidates:
+        try:
+            if not _owned(root, directory, finished=True) or not _marker(directory / IMPORTED_MARKER, directory.name):
+                raise ValueError('Маркеры завершённого импорта изменились; очистка остановлена')
+            _guard(path)
+            if path.parent != directory or path.resolve() != path:
+                raise ValueError('Не подтверждён путь временных данных')
+            # Re-preflight after ownership checks and then remove only planned entries.
+            plan = _scratch_plan(root, path)
+            _remove_scratch(root, path, plan)
+            result['deleted_bytes'] += plan[2]
+        except (OSError, ValueError) as error:
+            result['errors'].append(str(error))
+    return result

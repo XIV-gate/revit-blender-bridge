@@ -115,7 +115,7 @@ def main():
             assert scan['native_seconds'] < 15, scan
             assert source_sha256(source) == before
             report['success'] = True
-            deadline = time.monotonic() + 15
+            deadline = time.monotonic() + 60
             while process.poll() is None and time.monotonic() < deadline:
                 time.sleep(.25)
             print('NATIVE_REFERENCE_PROBE_PASS', json.dumps(scan, ensure_ascii=False), flush=True)
@@ -151,11 +151,13 @@ def main():
                 if not args.reference_probe:
                     session.request('shutdown')
                     wait_response(20)
-                    deadline = time.monotonic() + 15
+                    deadline = time.monotonic() + 60
                     while process.poll() is None and time.monotonic() < deadline:
                         time.sleep(.25)
             finally:
-                process.terminate()
+                if process.poll() is None:
+                    process.terminate()
+        report['worker_exit_code'] = process.poll()
         report['source_unchanged'] = source_sha256(source) == before
         atomic_write_json(root / 'native-result.json', report)
     print('NATIVE_OPTIONAL_STARTUP_PASS', json.dumps({

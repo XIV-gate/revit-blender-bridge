@@ -7,6 +7,24 @@ from xivgate_revit_bridge.core.model_lifecycle import preparation_options, prepa
 from xivgate_revit_bridge.core.jobs import JobSession
 
 class ModelLifecycleTests(unittest.TestCase):
+    def test_external_dependencies_invalidate_blender_snapshot_on_content_and_presence_changes(self):
+        import hashlib
+        from xivgate_revit_bridge.core.model_lifecycle import dependencies_current
+        with tempfile.TemporaryDirectory() as folder:
+            file = Path(folder).resolve() / 'reference.dwg'
+            file.write_bytes(b'old')
+            entry = {'path':str(file), 'exists':True, 'bytes':3, 'sha256':hashlib.sha256(b'old').hexdigest()}
+            self.assertTrue(dependencies_current([entry]))
+            file.write_bytes(b'new')
+            self.assertFalse(dependencies_current([entry]))
+            file.unlink()
+            self.assertFalse(dependencies_current([entry]))
+            missing = {'path':str(file),'exists':False,'bytes':0,'sha256':''}
+            self.assertTrue(dependencies_current([missing]))
+            file.write_bytes(b'new')
+            self.assertFalse(dependencies_current([missing]))
+            self.assertFalse(dependencies_current([dict(missing,path='https://example.invalid/ref')]))
+
     def test_all_four_flags_remain_independent(self):
         keys = set()
         for overwrite, reuse, keep, pack in itertools.product((False, True), repeat=4):

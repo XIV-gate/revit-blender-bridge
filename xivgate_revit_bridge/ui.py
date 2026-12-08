@@ -325,8 +325,10 @@ class RBB_Settings(bpy.types.PropertyGroup):
     reuse_prepared_model: BoolProperty(name='Использовать подготовленную копию', default=True,
         description='Искать подготовленный RVT в дате рядом с моделью и использовать его без открытия оригинала в Revit, даже если оригинал изменился. Если подходящей копии нет, подготовить оригинал заново')
     keep_temporary_data: BoolProperty(name='Сохранять временные данные', default=True,
-        description='Оставлять подготовленный RVT и промежуточные файлы для повторного использования. Если выключено, очистить их после успешного импорта; необходимые неупакованные текстуры сохраняются')
+        description='Сохранять подготовленный RVT, готовую геометрию и отчёты для повторного использования. Временные копии и tmp Revit удаляются после успешного импорта и штатного закрытия. Если выключено, сохраняются только необходимые неупакованные текстуры')
     catalog_preparation_options: StringProperty()
+    catalog_dependencies_json: StringProperty()
+    catalog_dependencies_verified: BoolProperty(default=True)
     catalog_revision: StringProperty()
     prepared_copy_date: StringProperty()
     prepared_copy_stale: BoolProperty(default=False)
@@ -1093,11 +1095,12 @@ class RBB_PT_panel(bpy.types.Panel):
         row = files.row(align=True)
         row.operator('xivgate_rbb.scan', text='Получить список', icon='VIEWZOOM')
         box = layout.box()
-        icon = 'ERROR' if props.status == 'ERROR' else 'QUESTION' if props.status == 'REQUIRES_ACTION' else 'INFO'
+        box.alert = props.status in {'REQUIRES_ACTION', 'STARTUP_CHECK'}
+        icon = 'ERROR' if props.status in {'ERROR', 'REQUIRES_ACTION', 'STARTUP_CHECK'} else 'INFO'
         _wrapped(box, props.message, context, icon=icon)
         if props.busy:
-            if props.status == 'REQUIRES_ACTION':
-                box.label(text='Ожидание ответа в Revit', icon='PAUSE')
+            if props.status in {'REQUIRES_ACTION', 'STARTUP_CHECK'}:
+                box.label(text='Ожидание ответа в Revit' if props.status == 'REQUIRES_ACTION' else 'Проверьте окно запуска Revit', icon='PAUSE')
             else:
                 box.progress(factor=props.progress, type='BAR', text='Обработка модели')
             row = box.row(align=True)

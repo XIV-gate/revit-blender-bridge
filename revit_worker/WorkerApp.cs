@@ -187,6 +187,7 @@ internal sealed class WorkerImplementation : IExternalApplication
     {
         scanReady = false; warnings.Clear(); scanWarnings.Clear();
         preparedModelHash = preparedSourceHash = preparedDate = ""; usedPreparedCache = sourceReplaced = false;
+        preparedDependencies = Array.Empty<object>(); preparedDependenciesVerified = true; preparedFallbackFile = "";
         copyDialogAcknowledgements.Clear();
         warnings.AddRange(startupWarnings);
         warningRecords.Clear();
@@ -208,6 +209,7 @@ internal sealed class WorkerImplementation : IExternalApplication
         bool reuse = !request.TryGetProperty("options", out var cacheOptions) || !cacheOptions.TryGetProperty("reuse_prepared_model", out var reusePrepared) || reusePrepared.ValueKind != JsonValueKind.False;
         bool keep = !request.TryGetProperty("options", out var keepOptions) || !keepOptions.TryGetProperty("keep_temporary_data", out var keepData) || keepData.ValueKind != JsonValueKind.False;
         bool overwrite = request.TryGetProperty("options", out var overwriteOptions) && overwriteOptions.TryGetProperty("overwrite_source", out var overwriteSource) && overwriteSource.ValueKind == JsonValueKind.True;
+        if (links) preparedDependenciesVerified = false;
         bool cacheAllowed = !links && reuse;
         PreparedModelCache.Entry? cached = null;
         if (cacheAllowed) {
@@ -223,6 +225,7 @@ internal sealed class WorkerImplementation : IExternalApplication
                     using (var cachedInfo = BasicFileInfo.Extract(cachedCopy))
                         if (!cachedInfo.IsSavedInCurrentVersion || (cachedInfo.IsWorkshared && OpenPolicy.NormalizeServerSnapshot(true, cachedInfo.CentralPath)))
                             throw new IOException("Подготовленный кэш несовместим с выбранным Revit.");
+                    preparedDependencies = entry.Dependencies.Select(value => (object)value).ToArray();
                     cached = entry; copy = cachedCopy;
                     usedPreparedCache = true; preparedModelHash = entry.ModelSha256; preparedSourceHash = entry.SourceSha256; preparedDate = entry.CreatedUtc;
                     if (preparedSourceHash != originalHash && entry.ModelSha256 != originalHash) warnings.Add("Использована ранее подготовленная копия: исходный RVT изменился. Для чтения актуального исходника выключите «Использовать подготовленную копию».");
@@ -321,10 +324,12 @@ internal sealed class WorkerImplementation : IExternalApplication
                     throw new IOException("Рабочая копия всё ещё ссылается на Revit Server; сетевое чтение ссылок не выполнялось.");
             }
             copy = prepared;
+            preparedFallbackFile = Path.GetFileName(prepared);
             normalized = true;
             warnings.Add("Модель общего проекта отсоединена и сохранена только в рабочей папке задания; исходный RVT не изменён.");
             Log("Workshared snapshot normalized locally with saved unloaded links.");
         }
+        if (cached == null && info.IsSavedInCurrentVersion && preparedFallbackFile.Length == 0) preparedFallbackFile = Path.GetFileName(copy);
         var modelPath = ModelPathUtils.ConvertUserVisiblePathToModelPath(copy);
         Status("references", "Подготовка внешних ссылок локальной копии", 0.07);
         // DoNotLoadLinks is documented by the shipped XML but absent from the public 2027 DLL.
@@ -367,15 +372,37 @@ internal sealed class WorkerImplementation : IExternalApplication
         try { document = ui.Application.OpenDocumentFile(modelPath, options); }
         finally { openingOwnedCopy = false; }
         if (failureAbortReason.Length > 0) throw new InvalidOperationException(failureAbortReason);
+        bool independent = true;
+        var dependencies = new List<PreparedDependency>();
+        if (cached == null) {
+        foreach (var id in ExternalFileUtils.GetAllExternalFileReferences(document)) {
+            CheckCancel();
+            using var reference = ExternalFileUtils.GetExternalFileReference(document, id);
+            string kind = reference.ExternalFileReferenceType.ToString();
+            if (kind == "RevitLink" || kind == "KeynoteTable" || kind == "AssemblyCodeTable") continue;
+            try {
+                string absolute = ModelPathUtils.ConvertModelPathToUserVisiblePath(reference.GetAbsolutePath());
+                dependencies.Add(PreparedDependency.Capture(absolute));
+                // Track the original relative location too; first-generation
+                // copied models may have had a missing rebased CAD location.
+                if (reference.PathType == PathType.Relative) {
+                    string relative = ModelPathUtils.ConvertModelPathToUserVisiblePath(reference.GetPath());
+                    dependencies.Add(PreparedDependency.Capture(Path.GetFullPath(Path.Combine(Path.GetDirectoryName(original)!, relative))));
+                }
+            } catch (Exception dependencyError) when (CacheFileError(dependencyError) || dependencyError is Autodesk.Revit.Exceptions.ApplicationException || dependencyError is ArgumentException || dependencyError is InvalidOperationException || dependencyError is NotSupportedException) {
+                independent = false; preparedDependenciesVerified = false;
+                Log("Prepared dependency verification unavailable: " + dependencyError.Message);
+            }
+        }
+        preparedDependencies = dependencies.GroupBy(value => value.Path, StringComparer.OrdinalIgnoreCase).Select(group => group.First().Descriptor()).ToArray();
+            if (preparedDependencies.Length > 256) {
+                independent = false; preparedDependenciesVerified = false;
+                warnings.Add("Подготовленный кэш недоступен: более 256 внешних зависимостей.");
+            }
+        }
         if ((keep || overwrite) && cached == null) {
             try {
-                bool independent = true;
-                foreach (var id in ExternalFileUtils.GetAllExternalFileReferences(document)) {
-                    using var reference = ExternalFileUtils.GetExternalFileReference(document, id);
-                    string kind = reference.ExternalFileReferenceType.ToString();
-                    if (kind != "RevitLink" && kind != "KeynoteTable" && kind != "AssemblyCodeTable") independent = false;
-                }
-                if (independent || overwrite) {
+                if (keep || overwrite) {
                     Status("caching_model", "Сохранение подготовленной модели для повторных загрузок", 0.12);
                     if (!normalized) {
                         string prepared = Protocol.Below(Path.Combine(root, "input"), Path.Combine(root, "input", Protocol.String(request, "request_id") + "-current.rvt"));
@@ -389,18 +416,21 @@ internal sealed class WorkerImplementation : IExternalApplication
                             document.SaveAs(prepared, save);
                         } finally { openingOwnedCopy = false; }
                         copy = prepared;
+                        preparedFallbackFile = Path.GetFileName(prepared);
                     }
                     if (failureAbortReason.Length > 0) throw new InvalidOperationException(failureAbortReason);
                     CheckCancel();
-                    if (keep && independent && !links) {
+                    if (keep) {
                         var entry = PreparedModelCache.Publish(root, copy, originalHash, sourceVersion, ui.Application.VersionNumber,
-                            ui.Application.VersionBuild, warnings.ToArray(), warningRecords.ToArray(), true, SourceIdentity(original));
+                            ui.Application.VersionBuild, warnings.ToArray(), warningRecords.ToArray(), true, SourceIdentity(original), dependencies, independent && !links);
                         preparedModelHash = entry.ModelSha256; preparedSourceHash = originalHash; preparedDate = entry.CreatedUtc;
+                        preparedFallbackFile = "";
+                        if (!independent || links) warnings.Add("Обновлённый RVT сохранён как резервный снимок. Автоматическое повторное открытие отключено: внешние зависимости не удалось проверить.");
                         Log("Prepared model cache STORED; entry=" + entry.Directory + "; sha256=" + entry.ModelSha256);
                     }
                 } else {
-                    Log("Prepared model cache skipped: external geometry references require fresh preparation.");
-                    warnings.Add("Подготовленная модель не сохранена в повторный кэш: обнаружены внешние зависимости геометрии.");
+                    Log("Prepared model cache skipped: external geometry references could not be verified safely.");
+                    warnings.Add("Подготовленная модель не сохранена в повторный кэш: внешние зависимости не удалось безопасно проверить (сеть, недоступный путь или меняющийся файл).");
                 }
             } catch (Exception ex) when (CacheFileError(ex) || ex is Autodesk.Revit.Exceptions.ApplicationException) {
                 if (overwrite) throw new IOException("Не удалось подготовить сохраняемый RVT; оригинал не заменён: " + ex.Message, ex);
@@ -482,7 +512,10 @@ internal sealed class WorkerImplementation : IExternalApplication
         ui.PostCommand(exit); Respond(true);
     }
     static string SourceIdentity(string path) => Compat.Hex(Compat.Sha256(System.Text.Encoding.UTF8.GetBytes(Path.GetFullPath(path).ToUpperInvariant()))).ToLowerInvariant();
-    object Source() => new { path = original, sha256 = originalHash, revit_version = document?.Application.VersionNumber ?? "2027", revit_build = document?.Application.VersionBuild ?? "", original_version = sourceVersion, prepared_sha256 = preparedModelHash, prepared_source_sha256 = preparedSourceHash, prepared_utc = preparedDate, used_prepared_cache = usedPreparedCache, source_replaced = sourceReplaced };
+    object[] preparedDependencies = Array.Empty<object>();
+    bool preparedDependenciesVerified = true;
+    string preparedFallbackFile = "";
+    object Source() => new { path = original, sha256 = originalHash, revit_version = document?.Application.VersionNumber ?? "2027", revit_build = document?.Application.VersionBuild ?? "", original_version = sourceVersion, prepared_sha256 = preparedModelHash, prepared_source_sha256 = preparedSourceHash, prepared_utc = preparedDate, used_prepared_cache = usedPreparedCache, source_replaced = sourceReplaced, dependencies = preparedDependencies, dependencies_verified = preparedDependenciesVerified, preserve_prepared_input = preparedFallbackFile };
     internal static string Workset(Element e) { try { return e.Document.GetWorksetTable().GetWorkset(e.WorksetId)?.Name ?? ""; } catch { return ""; } }
     static (string, string) Recommend(Element e)
     {

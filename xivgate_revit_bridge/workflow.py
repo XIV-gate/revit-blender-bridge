@@ -1,5 +1,6 @@
 """Blender project settings for the Early Access workflow; no profile writes."""
 from pathlib import Path
+import os
 
 import bpy
 
@@ -38,11 +39,11 @@ def cache_info(props):
     return cache_summary(root, active_directory=active, protected_directories=referenced_jobs(root))
 
 
-def referenced_jobs(root):
+def referenced_jobs(root, preserve_catalogs_except=None):
     """Preserve jobs supplying external images/libraries/cache files to any scene."""
     result = set()
     for value in bpy.utils.blend_paths(absolute=True, packed=False, local=False):
-        path = Path(value).resolve()
+        path = Path(os.path.abspath(value))
         if path.is_relative_to(root):
             parts = path.relative_to(root).parts
             if parts:
@@ -52,6 +53,11 @@ def referenced_jobs(root):
     from .blender_import import OWNER, ROOT_FLAG
     for scene in bpy.data.scenes:
         props = getattr(scene, 'xivgate_revit_bridge', None)
+        if preserve_catalogs_except is not None and scene != preserve_catalogs_except and props and props.catalog_source and props.job_directory:
+            job = Path(props.job_directory).resolve()
+            if job.parent == root:
+                result.add(job)
+                result.add(root / 'prepared_models')
         if not props or not props.import_id or not props.import_manifest_path:
             continue
         if not any(c.get(OWNER) == props.import_id and c.get(ROOT_FLAG) for c in scene.collection.children_recursive):
@@ -93,4 +99,4 @@ def prepare_automatic_cleanup(scene, root):
 
 def finish_automatic_cleanup(scene, root):
     root = Path(root).resolve()
-    return clear_completed(root, protected_directories=referenced_jobs(root))
+    return clear_completed(root, protected_directories=referenced_jobs(root, preserve_catalogs_except=scene))

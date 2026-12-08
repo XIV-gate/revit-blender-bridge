@@ -1,5 +1,15 @@
 # Verification history
 
+## 0.6.1 Stable — 2026-12-08
+
+- 266 Python tests: pass, one privilege-dependent skip. C# prepared-cache tests: 41 assertions on each of .NET Framework 4.8, .NET 8 and .NET 10; protocol assertions: 275 / 271 / 271. All six worker variants compile. Frozen loader files and registration remain unchanged.
+- Isolated Blender 5.3.0 and 4.2.14: installation/enabling of the actual ZIP, controller/import cleanup, cross-scene worker ownership, unverified dependencies, scene lifecycle, hidden owned security-window recognition, and actual 0.6.0 → 0.6.1 → 0.6.0 updater transitions pass. Source workflow checks also cover selective exports, local reimport and unpacked texture preservation in 5.3.
+- Native Revit 2027: copied 2023 model, full catalog 59,924 elements. First preparation/scan 379.55 seconds; cached repeats 28.43 and 27.19 seconds. Eight selected elements exported and imported through actual USD/Blender; this is not a full-model Blender import benchmark. Source SHA256 unchanged. Final worker SHA256: a953a3585516f3eeb04a936db7f4d37a2ac43390b52c81e119b426694a5f67dc. Final native process exits 0 after authenticated API shutdown; test deadline increased because 15 seconds could be insufficient.
+- Native scratch compaction removed working RVTs (first run 633,574,911 bytes; cached run 367,104,000 bytes), retaining one prepared model and usable exported geometry. Revit-created AdskCRS junctions are removed as links without traversing shared Autodesk data. A later Windows run retained an empty locked scratch directory: reported as a cleanup warning, no remaining scratch files/links. Tests distinguish this from retained data.
+- Invalid/unverified dependencies preserve recovery copies but do not permit automatic reuse; failed publication protects input. Concurrent cache publication is serialized; unknown/corrupt/locked snapshots are not force-deleted. Dependency changes by external applications are not a cross-application atomic transaction.
+- Security caption recognition uses the owned process ID. GUI popup styling was not visually inspected; background host and hidden Win32 fixtures exercise detection and controller behavior. No trust button is clicked automatically.
+- Package SHA256: 0b78c116517396f879fdb0c294ddcda27d444ae7a91502f9c00a316a91593dbb. User profiles, Preferences, original RVT and original blend remain untouched. Existing user folders are not retroactively cleaned.
+
 ## 0.5.3 Early Access — 2026-11-03
 
 - Reproduced the actual startup failure: the installed Dynamo Player selects

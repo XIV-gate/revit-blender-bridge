@@ -47,6 +47,9 @@ class TestWorker:
             response = {key: request[key] for key in ('schema', 'session_id', 'request_id')}
             response.update(success=True, action=request['action'])
             if request['action'] == 'scan':
+                Path(request['source_copy']).write_bytes(b'test-only working copy')
+                (self.directory / 'tmp').mkdir(exist_ok=True)
+                (self.directory / 'tmp/revittemp').write_bytes(b'test-only Revit temporary data')
                 elements = [dict(id=key, unique_id='unique-' + key, name='Fixture ' + key,
                     category_id='windows' if key != '13' else 'walls', category_name='Окна' if key != '13' else 'Стены',
                     type_id='window' if key != '13' else 'wall', type_name='Window type' if key != '13' else 'Wall type',
@@ -64,7 +67,7 @@ class TestWorker:
                 manifest = write_fixture(output, fixture_ids)
                 data = read_json(manifest)
                 original = Path(request['source_rvt'])
-                data['source'] = {'path': str(original), 'sha256': hashlib.sha256(original.read_bytes()).hexdigest()}
+                data['source'] = {'preserve_prepared_input': '', 'path': str(original), 'sha256': hashlib.sha256(original.read_bytes()).hexdigest()}
                 atomic_write_json(manifest, data)
                 if self.composite_delta and request['selection']['include_ids'] == ['13']:
                     data = read_json(manifest)
@@ -127,6 +130,10 @@ with patch.object(runtime, 'WorkerProcess', TestWorker), patch.object(runtime, '
     bpy.context.window.scene = bpy.data.scenes.new('Other active scene')
     wait_ready()
     assert props.status == 'DONE' and props.result_placements == 3, props.message
+    assert runtime.STATE.worker is None, 'Successful import must close its Revit before cleaning scratch'
+    assert not (Path(props.job_directory) / 'input').exists()
+    assert not (Path(props.job_directory) / 'tmp').exists()
+    assert Path(props.import_manifest_path).is_file()
     assert props.result_collection in scene.collection.children
     assert props.result_collection not in bpy.context.scene.collection.children
     # Changing only the matcher must reprocess the verified original snapshot,

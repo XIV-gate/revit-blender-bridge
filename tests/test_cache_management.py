@@ -26,6 +26,57 @@ class CacheManagementTests(unittest.TestCase):
         session.finish()
         return session
 
+    def test_compact_only_successful_finished_job_keeps_outputs_and_unknown_root_files(self):
+        from xivgate_revit_bridge.core.cache_management import compact_finished_job
+        session = JobSession.create(self.root)
+        (session.directory / 'input/model.rvt').write_bytes(b'copy')
+        (session.directory / 'input/model_backup').mkdir()
+        (session.directory / 'input/model_backup/old.rws').write_bytes(b'backup')
+        (session.directory / 'tmp').mkdir()
+        (session.directory / 'tmp/revittemp').write_bytes(b'temporary')
+        (session.directory / 'output/mesh.usdc').write_bytes(b'mesh')
+        (session.directory / 'notes.txt').write_bytes(b'unknown preserve')
+        imported = session.directory / '.agr_revit_bridge_imported.json'
+        imported.write_text(json.dumps({'schema':1,'package_id':'xivgate_revit_bridge','session_id':session.session_id}))
+        self.assertEqual(compact_finished_job(session.directory)['deleted_bytes'], 0)
+        session.finish()
+        result = compact_finished_job(session.directory)
+        self.assertGreater(result['deleted_bytes'], 0)
+        self.assertFalse((session.directory / 'input').exists())
+        self.assertFalse((session.directory / 'tmp').exists())
+        self.assertTrue((session.directory / 'output/mesh.usdc').is_file())
+        self.assertTrue((session.directory / 'notes.txt').is_file())
+        self.assertEqual(compact_finished_job(session.directory)['deleted_bytes'], 0)
+
+    def test_compact_refuses_unsuccessful_job_and_protects_external_references(self):
+        from xivgate_revit_bridge.core.cache_management import compact_finished_job
+        session = self.finished()
+        (session.directory / 'input/used.png').write_bytes(b'image')
+        self.assertEqual(compact_finished_job(session.directory)['deleted_bytes'], 0)
+        (session.directory / '.agr_revit_bridge_imported.json').write_text(json.dumps({'schema':1,'package_id':'xivgate_revit_bridge','session_id':session.session_id}))
+        compact_finished_job(session.directory, protected_paths=[session.directory/'input/used.png'])
+        self.assertTrue((session.directory / 'input/used.png').is_file())
+
+    def test_scratch_junction_is_unlinked_without_traversing_foreign_target(self):
+        import subprocess
+        from xivgate_revit_bridge.core.cache_management import compact_finished_job
+        session = self.finished()
+        (session.directory / '.agr_revit_bridge_imported.json').write_text(json.dumps({'schema':1,'package_id':'xivgate_revit_bridge','session_id':session.session_id}))
+        scratch = session.directory / 'tmp'
+        scratch.mkdir()
+        target = self.root / 'foreign-shared-data'
+        target.mkdir()
+        protected = target / 'keep.bin'
+        protected.write_bytes(b'foreign data must survive')
+        link = scratch / 'AdskCRS'
+        result = subprocess.run(['cmd.exe','/c','mklink','/J',str(link),str(target)],capture_output=True)
+        self.assertEqual(result.returncode,0,result.stderr)
+        result = compact_finished_job(session.directory)
+        self.assertEqual(result['errors'],[])
+        self.assertEqual(result['deleted_bytes'],0)
+        self.assertFalse(scratch.exists())
+        self.assertEqual(protected.read_bytes(),b'foreign data must survive')
+
     def prepared(self):
         root = self.root / 'prepared_models'
         root.mkdir(exist_ok=True)

@@ -103,6 +103,8 @@ class JobSession:
                 raise ValueError('Исходный RVT должен находиться вне задания')
             if Path(source).suffix.lower() != '.rvt':
                 raise ValueError('Требуется файл RVT')
+        if action in ('scan', 'export'):
+            contained_path(self.directory, '.agr_revit_bridge_imported.json').unlink(missing_ok=True)
         request_id = str(uuid.uuid4())
         source_copy = (str(contained_path(self.directory, Path('input') / (request_id + '.rvt')))
                        if action == 'scan' else self.source_copy)

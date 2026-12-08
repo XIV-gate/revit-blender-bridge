@@ -25,6 +25,7 @@ public static class PreparedModelCache
         public string ModelSha256 { get; internal set; } = "";
         public long ModelBytes { get; internal set; }
         public string Directory { get; internal set; } = "";
+        public JsonElement[] Dependencies { get; internal set; } = Array.Empty<JsonElement>();
     }
     public static Entry? TryGet(string jobRoot, string sourceSha, string revitYear, string revitBuild, bool ignoreSourceChanges = false, string sourceIdentity = "")
     {
@@ -44,11 +45,12 @@ public static class PreparedModelCache
                 if (!File.Exists(ready)) continue; // A crashed publisher never exposes its partial copy.
                 using var document = ReadBounded(ready);
                 var value = document.RootElement;
-                if (!Identity(value, "prepared_model") || !Integer(value, "policy", 1) ||
+                if (!Identity(value, "prepared_model") || (!Integer(value, "policy", 1) && !Integer(value, "policy", 2)) ||
                     Protocol.String(value, "entry_id") != id || !IsHash(Protocol.String(value, "source_sha256")) ||
                     (!ignoreSourceChanges && Protocol.String(value, "source_sha256") != sourceSha) ||
                     Protocol.String(value, "revit_version") != revitYear || Protocol.String(value, "revit_build") != revitBuild ||
                     Protocol.String(value, "model_file") != "model.rvt") continue;
+                if (!ReadyDescriptor(value, id) || (sourceIdentity.Length > 0 && Protocol.String(value, "source_identity") != sourceIdentity)) continue;
                 string hash = Protocol.String(value, "model_sha256"), format = Protocol.String(value, "source_format");
                 if (!IsHash(hash) || (ignoreSourceChanges && Protocol.String(value, "source_sha256") != sourceSha && hash != sourceSha
                     && (string.IsNullOrEmpty(sourceIdentity) || Protocol.String(value, "source_identity") != sourceIdentity)) || string.IsNullOrWhiteSpace(format) ||
@@ -56,13 +58,16 @@ public static class PreparedModelCache
                     !DateTimeOffset.TryParseExact(Protocol.String(value, "created_utc"), "O", CultureInfo.InvariantCulture, DateTimeStyles.None, out _) ||
                     !value.TryGetProperty("warnings", out var warnings) || warnings.ValueKind != JsonValueKind.Array || warnings.EnumerateArray().Any(x => x.ValueKind != JsonValueKind.String) ||
                     !value.TryGetProperty("warning_records", out var records) || records.ValueKind != JsonValueKind.Array || records.EnumerateArray().Any(x => x.ValueKind != JsonValueKind.Object)) continue;
+                bool hasDependencies = value.TryGetProperty("dependencies", out var dependencies);
+                if (Integer(value, "policy", 2) && (!hasDependencies || dependencies.ValueKind != JsonValueKind.Array || dependencies.GetArrayLength() == 0)) continue;
+                if (hasDependencies && !PreparedDependency.Matches(dependencies)) return null;
                 var contents = System.IO.Directory.GetFileSystemEntries(directory);
                 if (contents.Length != 2 || contents.Any(x => Path.GetFileName(x) != "model.rvt" && Path.GetFileName(x) != ReadyMarker)) continue;
                 string model = Protocol.Below(root, Path.Combine(directory, "model.rvt"));
                 using (var input = new FileStream(model, FileMode.Open, FileAccess.Read, FileShare.Read))
                     if (input.Length != length || Compat.Hex(Compat.Sha256(input)).ToLowerInvariant() != hash) continue;
                 return new Entry { SourceSha256 = Protocol.String(value, "source_sha256"), CreatedUtc = Protocol.String(value, "created_utc"), Directory = directory, ModelPath = model, SourceFormat = format, ModelSha256 = hash, ModelBytes = length,
-                    Warnings = warnings.EnumerateArray().Select(x => x.GetString()!).ToArray(), WarningRecords = records.EnumerateArray().Select(x => x.Clone()).ToArray() };
+                    Warnings = warnings.EnumerateArray().Select(x => x.GetString()!).ToArray(), WarningRecords = records.EnumerateArray().Select(x => x.Clone()).ToArray(), Dependencies = hasDependencies ? dependencies.EnumerateArray().Select(x => x.Clone()).ToArray() : Array.Empty<JsonElement>() };
             } catch (Exception ex) when (ex is IOException || ex is JsonException || ex is InvalidDataException || ex is UnauthorizedAccessException || ex is InvalidOperationException) {
                 // Never repair or delete an untrusted/corrupt entry. Another immutable entry may be usable.
             }
@@ -70,7 +75,21 @@ public static class PreparedModelCache
         return null;
     }
     public static Entry Publish(string jobRoot, string preparedPath, string sourceSha, string sourceFormat, string revitYear, string revitBuild,
-        IEnumerable<string> warnings, IEnumerable<object> warningRecords, bool replaceExisting = false, string sourceIdentity = "")
+        IEnumerable<string> warnings, IEnumerable<object> warningRecords, bool replaceExisting = false, string sourceIdentity = "", IEnumerable<PreparedDependency>? dependencies = null, bool dependenciesVerified = true)
+    {
+        string root = CacheRoot(jobRoot), key;
+        using (var bytes = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(root.ToUpperInvariant()))) key = Compat.Hex(Compat.Sha256(bytes));
+        using var mutex = new System.Threading.Mutex(false, "Local\\XIVgate.RBB.Prepared." + key);
+        bool held = false;
+        try {
+            try { held = mutex.WaitOne(TimeSpan.FromSeconds(30)); }
+            catch (System.Threading.AbandonedMutexException) { held = true; }
+            if (!held) throw new IOException("Prepared cache is being saved by another process.");
+            return PublishLocked(jobRoot, preparedPath, sourceSha, sourceFormat, revitYear, revitBuild, warnings, warningRecords, replaceExisting, sourceIdentity, dependencies, dependenciesVerified);
+        } finally { if (held) mutex.ReleaseMutex(); }
+    }
+    static Entry PublishLocked(string jobRoot, string preparedPath, string sourceSha, string sourceFormat, string revitYear, string revitBuild,
+        IEnumerable<string> warnings, IEnumerable<object> warningRecords, bool replaceExisting = false, string sourceIdentity = "", IEnumerable<PreparedDependency>? dependencies = null, bool dependenciesVerified = true)
     {
         ValidateKey(sourceSha, revitYear, revitBuild);
         string root = CacheRoot(jobRoot);
@@ -80,6 +99,13 @@ public static class PreparedModelCache
         // Validate even on a hit: callers cannot publish a foreign input by supplying a known hash.
         using (var input = new FileStream(prepared, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
             if (input.Length <= 0) throw new InvalidDataException("Empty prepared model.");
+        var dependencyArray = (dependencies ?? Array.Empty<PreparedDependency>()).GroupBy(item => item.Path, StringComparer.OrdinalIgnoreCase).Select(group => group.First()).ToArray();
+        if (dependencyArray.Length > 256) {
+            if (dependenciesVerified) throw new IOException("Too many dependencies for prepared cache.");
+            dependencyArray = dependencyArray.Take(256).ToArray();
+        }
+        using (var dependencyCheck = JsonDocument.Parse(JsonSerializer.Serialize(dependencyArray.Select(item => item.Descriptor()).ToArray())))
+            if (dependenciesVerified && !PreparedDependency.Matches(dependencyCheck.RootElement)) throw new IOException("Dependencies changed during prepared cache publication.");
         var warningArray = warnings.ToArray();
         var recordArray = warningRecords.ToArray();
         if (warningArray.Any(x => x == null)) throw new InvalidDataException("Invalid warning text.");
@@ -114,22 +140,15 @@ public static class PreparedModelCache
                 if (input.Length != size || Compat.Hex(Compat.Sha256(input)).ToLowerInvariant() != hash)
                     throw new IOException("Prepared RVT cache copy failed integrity verification.");
             if (size <= 0) throw new InvalidDataException("Empty copied model.");
-            var descriptor = new { schema = 1, package_id = Package, kind = "prepared_model", entry_id = id, policy = 1, source_sha256 = sourceSha, source_identity = sourceIdentity,
+            var descriptor = new { schema = 1, package_id = Package, kind = "prepared_model", entry_id = id, policy = !dependenciesVerified ? 3 : dependencyArray.Length > 0 ? 2 : 1, dependencies_verified = dependenciesVerified, dependencies = dependencyArray.Select(item => item.Descriptor()).ToArray(), source_sha256 = sourceSha, source_identity = sourceIdentity,
                 revit_version = revitYear, revit_build = revitBuild, source_format = sourceFormat, model_file = "model.rvt", model_sha256 = hash,
                 model_bytes = size, created_utc = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture), warnings = warningArray, warning_records = recordArray };
             if (System.Text.Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(descriptor, Protocol.Json)) > MaximumDescriptorBytes) throw new InvalidDataException("Prepared descriptor exceeds limit.");
             using var clonedRecords = JsonDocument.Parse(JsonSerializer.Serialize(recordArray));
+            using (var dependencyCheck = JsonDocument.Parse(JsonSerializer.Serialize(dependencyArray.Select(item => item.Descriptor()).ToArray())))
+                if (dependenciesVerified && !PreparedDependency.Matches(dependencyCheck.RootElement)) throw new IOException("Dependencies changed while saving prepared RVT.");
             Protocol.Atomic(ready, descriptor);
-            if (existing != null) {
-                // Replace only the previously validated model for this build.
-                // A reader's Windows lock leaves the old entry for explicit cleanup.
-                try {
-                    NoLinks(existing.Directory);
-                    File.Delete(existing.ModelPath);
-                    File.Delete(Protocol.Below(root, Path.Combine(existing.Directory, ReadyMarker)));
-                    System.IO.Directory.Delete(existing.Directory, false);
-                } catch (IOException) { } catch (UnauthorizedAccessException) { }
-            }
+            PruneSuperseded(root, directory, sourceSha, sourceIdentity, revitYear, revitBuild);
             return new Entry { SourceSha256 = sourceSha, CreatedUtc = descriptor.created_utc, Directory = directory, ModelPath = model, SourceFormat = sourceFormat, ModelSha256 = hash, ModelBytes = size,
                 Warnings = warningArray, WarningRecords = clonedRecords.RootElement.EnumerateArray().Select(x => x.Clone()).ToArray() };
         } catch {
@@ -142,6 +161,52 @@ public static class PreparedModelCache
                 System.IO.Directory.Delete(directory, false);
             } catch (IOException) { } catch (UnauthorizedAccessException) { }
             throw;
+        }
+    }
+
+    static bool ReadyDescriptor(JsonElement value, string id)
+    {
+        if (!Identity(value, "prepared_model") || Protocol.String(value, "entry_id") != id
+            || (!Integer(value, "policy", 1) && !Integer(value, "policy", 2) && !Integer(value, "policy", 3))
+            || Protocol.String(value, "model_file") != "model.rvt"
+            || !IsHash(Protocol.String(value, "source_sha256")) || !IsHash(Protocol.String(value, "model_sha256"))
+            || string.IsNullOrWhiteSpace(Protocol.String(value, "source_format"))
+            || !value.TryGetProperty("model_bytes", out var bytes) || !bytes.TryGetInt64(out long size) || size <= 0
+            || !DateTimeOffset.TryParseExact(Protocol.String(value, "created_utc"), "O", CultureInfo.InvariantCulture, DateTimeStyles.None, out _)
+            || !value.TryGetProperty("warnings", out var warnings) || warnings.ValueKind != JsonValueKind.Array || warnings.EnumerateArray().Any(item => item.ValueKind != JsonValueKind.String)
+            || !value.TryGetProperty("warning_records", out var records) || records.ValueKind != JsonValueKind.Array || records.EnumerateArray().Any(item => item.ValueKind != JsonValueKind.Object)) return false;
+        if (Integer(value, "policy", 3) && (!value.TryGetProperty("dependencies_verified", out var verified) || verified.ValueKind != JsonValueKind.False)) return false;
+        bool has = value.TryGetProperty("dependencies", out var dependencies);
+        if (Integer(value, "policy", 2) && (!has || dependencies.ValueKind != JsonValueKind.Array || dependencies.GetArrayLength() == 0)) return false;
+        return !has || PreparedDependency.ValidDescriptors(dependencies);
+    }
+
+    static void PruneSuperseded(string root, string keep, string sourceSha, string identity, string year, string build)
+    {
+        // Delete only fully verified owned snapshots of this same model/build.
+        // Corrupt, unknown, foreign and currently locked entries remain untouched.
+        foreach (var directory in System.IO.Directory.GetDirectories(root)) {
+            if (directory == keep) continue;
+            try {
+                NoLinks(directory);
+                string id = Path.GetFileName(directory);
+                if (!Guid.TryParseExact(id, "N", out _) || id != id.ToLowerInvariant()) continue;
+                string ready = Protocol.Below(root, Path.Combine(directory, ReadyMarker));
+                using var record = ReadBounded(ready);
+                var value = record.RootElement;
+                if (!ReadyDescriptor(value, id) || identity.Length == 0 || Protocol.String(value, "source_identity") != identity
+                    || Protocol.String(value, "revit_version") != year || Protocol.String(value, "revit_build") != build
+                    || Protocol.String(value, "model_file") != "model.rvt"
+) continue;
+                var contents = System.IO.Directory.GetFileSystemEntries(directory);
+                if (contents.Length != 2 || contents.Any(path => Path.GetFileName(path) != ReadyMarker && Path.GetFileName(path) != "model.rvt")) continue;
+                string model = Protocol.Below(root, Path.Combine(directory, "model.rvt"));
+                NoLinks(model);
+                string expected = Protocol.String(value, "model_sha256");
+                if (!IsHash(expected) || !value.TryGetProperty("model_bytes", out var bytes) || !bytes.TryGetInt64(out long size)) continue;
+                using (var file = File.OpenRead(model)) if (file.Length != size || Compat.Hex(Compat.Sha256(file)).ToLowerInvariant() != expected) continue;
+                File.Delete(model); File.Delete(ready); System.IO.Directory.Delete(directory, false);
+            } catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException || ex is InvalidDataException || ex is InvalidOperationException) { }
         }
     }
 
