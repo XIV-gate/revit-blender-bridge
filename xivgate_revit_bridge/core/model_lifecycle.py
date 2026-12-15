@@ -7,12 +7,12 @@ from .jobs import source_sha256, atomic_write_json
 
 
 def preparation_options(props):
-    return {name: bool(getattr(props, name, default)) for name, default in
-            (("overwrite_source", False), ("reuse_prepared_model", True), ("keep_temporary_data", True))}
+    # Ignore obsolete settings persisted in user .blend files, including overwrite.
+    return dict(overwrite_source=False, reuse_prepared_model=True, keep_temporary_data=True)
 
 
 def preparation_key(props):
-    return json.dumps({**preparation_options(props), "load_links": bool(getattr(props, "load_links", False))}, sort_keys=True)
+    return json.dumps(dict(policy=7, load_links=bool(getattr(props, "load_links", False))), sort_keys=True)
 
 
 def retain_texture(root, source):

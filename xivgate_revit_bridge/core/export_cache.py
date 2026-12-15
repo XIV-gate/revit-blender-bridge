@@ -365,3 +365,27 @@ def lookup_snapshot(cache_root, manifest_path, source_sha256):
         return manifest
     except (CacheError, OSError, ValueError, TypeError, KeyError, UnicodeError, AttributeError):
         return None
+
+def capture_texture_state(manifest, previous=None):
+    """Retain the complete bitmap dependency set across incremental exports."""
+    try:
+        value, _ = _json(Path(manifest), _MAX_MANIFEST_BYTES)
+        if value.get('cache_reusable') is not True:
+            return ''
+        entries = json.loads(previous) if previous is not None else []
+        merged = {item['path']: item for item in entries}
+        for item in value['cache_dependencies']:
+            if item['path'] in merged and merged[item['path']] != item:
+                return ''
+            merged[item['path']] = item
+        return json.dumps(list(merged.values()), sort_keys=True)
+    except (OSError, CacheError, KeyError, ValueError, TypeError, AttributeError):
+        return ''
+
+
+def texture_state_current(encoded):
+    try:
+        _verify_dependencies(dict(cache_reusable=True, cache_dependencies=json.loads(encoded)))
+        return True
+    except (OSError, CacheError, TypeError, ValueError):
+        return False

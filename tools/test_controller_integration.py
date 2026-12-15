@@ -67,6 +67,7 @@ class TestWorker:
                 manifest = write_fixture(output, fixture_ids)
                 data = read_json(manifest)
                 original = Path(request['source_rvt'])
+                data.update(cache_reusable=True, cache_dependencies=[])
                 data['source'] = {'preserve_prepared_input': '', 'path': str(original), 'sha256': hashlib.sha256(original.read_bytes()).hexdigest()}
                 atomic_write_json(manifest, data)
                 if self.composite_delta and request['selection']['include_ids'] == ['13']:

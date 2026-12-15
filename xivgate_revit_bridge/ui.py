@@ -40,6 +40,10 @@ def legacy_instances_changed(props, context):
     finally: _MODE_SYNC.discard(key)
 
 
+def import_materials_changed(props, context):
+    props.import_textures = props.import_materials
+
+
 def _text_metrics(context, width=None, inset=0):
     """Return physical-pixel width and the current UI-font measurement.
 
@@ -329,6 +333,7 @@ class RBB_Settings(bpy.types.PropertyGroup):
     catalog_preparation_options: StringProperty()
     catalog_dependencies_json: StringProperty()
     catalog_dependencies_verified: BoolProperty(default=True)
+    catalog_source_sha256: StringProperty()
     catalog_revision: StringProperty()
     prepared_copy_date: StringProperty()
     prepared_copy_stale: BoolProperty(default=False)
@@ -344,7 +349,8 @@ class RBB_Settings(bpy.types.PropertyGroup):
     use_revit_instances: BoolProperty(name='Учитывать данные Revit', default=True, description='Учитывать нативные варианты Revit, разные локальные начала и неиспользуемые UV нетекстурных материалов. Размеры, нормали и текстурные UV проверяются; мировое размещение сохраняется')
     instance_tolerance_mm: FloatProperty(name='Допуск, мм', default=0.1, min=0, max=1000, soft_max=10, precision=4,
         description='Допустимое расхождение геометрии при поиске инстансов. 0 — точное сравнение. Больший допуск объединяет больше близких вариантов; изменение применяется при обновлении импорта из сохранённой выгрузки')
-    import_materials: BoolProperty(name='Переносить материалы', default=True, description='Создать материалы Blender из доступных данных Revit')
+    import_materials: BoolProperty(name='Материалы и текстуры', default=True, update=import_materials_changed,
+        description='Перенести материалы Revit и найденные изображения. Отсутствующие текстуры перечисляются в отчёте')
     import_textures: BoolProperty(name='Переносить доступные текстуры', default=True, description='Перенести найденные локальные изображения; отсутствующие файлы перечисляются в отчёте')
     pack_images: BoolProperty(name='Упаковать текстуры в .blend', default=True, description='Встроить найденные изображения в сохранённый .blend для передачи модели')
     center_model: BoolProperty(name='Разместить около начала координат', default=True, description='Общее смещение XY для превью и модели; высоты сохраняются', update=centering_changed)
@@ -353,8 +359,9 @@ class RBB_Settings(bpy.types.PropertyGroup):
     curve_detail: IntProperty(name='Детализация кривых', default=5, min=1, max=15,
         description='Разбиение криволинейных поверхностей на треугольники: 1 — грубее, 15 — плавнее и тяжелее. 5 сохраняет прежнее качество; 8 — обычный уровень Revit. Плоские грани не должны усложняться')
     show_import_settings: BoolProperty(name='Настройки импорта', default=True, description='Геометрия, инстансы, материалы, текстуры и координаты импортируемой модели')
-    show_program_settings: BoolProperty(name='Настройки программы', default=False, description='Выбор и подключение версии Revit, расположение и хранение рабочих данных')
-    show_advanced: BoolProperty(name='Настройки', default=False, description='Подключение Revit, параметры импорта и рабочие данные — каждый в своём разделе')
+    show_program_settings: BoolProperty(name='Настройки программы', default=False, description='Подключение Revit и расположение рабочих данных')
+    show_advanced: BoolProperty(name='Дополнительно', default=False, description='Параметры геометрии, координат и упаковки текстур')
+    show_updates: BoolProperty(name='Обновления', default=False, description='Проверить и установить опубликованные версии AGR Revit Bridge')
     list_mode: EnumProperty(name='Показать', items=[('categories', 'Категории', 'Группировать элементы по категориям Revit'),
         ('worksets', 'Рабочие наборы', 'Группировать элементы по рабочим наборам Revit'),
         ('types', 'Типы', 'Группировать по семейству и типу; один тип можно включить целиком'),
@@ -384,6 +391,7 @@ class RBB_Settings(bpy.types.PropertyGroup):
     import_id: StringProperty()
     import_source: StringProperty()
     import_context_json: StringProperty()
+    import_dependencies_json: StringProperty()
     import_manifest_path: StringProperty(subtype='FILE_PATH')
     import_snapshot_context_json: StringProperty()
     import_snapshot_selection_json: StringProperty()
@@ -1005,25 +1013,28 @@ class RBB_OT_install_update(bpy.types.Operator):
 
 
 def draw_import_settings(layout, props):
+    layout.prop(props, 'import_mode')
+    layout.prop(props, 'detail_level', text='Детализация')
+    layout.prop(props, 'import_materials')
+
+
+def draw_advanced_settings(layout, props):
     options = layout.box()
-    options.label(text='Геометрия', icon='MESH_DATA')
-    options.prop(props, 'import_mode')
     if settings_mode(props) == 'INSTANCES':
         options.prop(props, 'use_revit_instances')
         options.prop(props, 'instance_tolerance_mm')
-    for field in ('detail_level', 'curve_detail', 'center_model', 'filter_remote_geometry'):
+    for field in ('curve_detail', 'center_model', 'filter_remote_geometry'):
         options.prop(props, field)
-    materials = layout.box()
-    materials.label(text='Материалы и текстуры', icon='MATERIAL')
-    for field in ('import_materials', 'import_textures', 'pack_images'):
-        materials.prop(props, field)
-    if props.import_id:
-        layout.operator('xivgate_rbb.import_selected', text='Перевыгрузить из Revit', icon='FILE_REFRESH').force_refresh = True
+    packing = options.row()
+    packing.enabled = props.import_materials
+    packing.prop(props, 'pack_images')
+    refresh = options.row()
+    refresh.enabled = bool(props.catalog_source) and props.selected_count > 0
+    refresh.operator('xivgate_rbb.import_selected', text='Перечитать оригинал RVT', icon='FILE_REFRESH').force_refresh = True
 
 
 def draw_program_settings(layout, props, context):
     connection = layout.box()
-    connection.label(text='Подключение Revit', icon='PLUGIN')
     state = runtime.connection_info(props)
     title = f"Revit {state['year']} · {state['version']}" if 'year' in state else 'Выбрать установленный Revit'
     connection.label(text=title, icon='PLUGIN')
@@ -1041,22 +1052,39 @@ def draw_program_settings(layout, props, context):
         row.operator('xivgate_rbb.show_worker', text='Показать Revit', icon='WINDOW')
 
     storage = layout.box()
-    storage.label(text='Подготовка RVT и рабочие данные', icon='FILE_FOLDER')
-    for field in ('overwrite_source', 'reuse_prepared_model', 'keep_temporary_data'):
-        storage.prop(props, field, text={'overwrite_source': 'Перезаписывать оригинал RVT', 'reuse_prepared_model': 'Использовать подготовленный RVT', 'keep_temporary_data': 'Сохранять данные после импорта'}[field])
-    storage.prop(props, 'reuse_export_cache', text='Использовать готовую геометрию')
-    if not props.keep_temporary_data:
-        storage.label(text='После импорта: удалить временные файлы' if props.pack_images else 'После импорта: оставить нужные текстуры')
-    storage.label(text='Базовая папка для данных (необязательно)')
-    storage.prop(props, 'cache_directory', text='')
-    if not props.cache_directory:
-        storage.label(text='Автоматически: рядом с выбранным RVT')
-    try:
-        root = workflow.cache_root(props)
-        _wrapped(storage, 'Данные этой модели: ' + str(root), context)
-    except (OSError, ValueError):
-        storage.label(text='Выберите RVT, чтобы увидеть папку данных')
-    storage.operator('xivgate_rbb.clear_cache', text='Очистить данные этой модели сейчас', icon='TRASH')
+    storage.prop(props, 'cache_directory')
+    if props.source_rvt:
+        try:
+            root = workflow.cache_root(props)
+            _wrapped(storage, str(root), context, icon='FILE_FOLDER')
+        except (OSError, ValueError):
+            pass
+    clear = storage.row()
+    clear.enabled = bool(props.source_rvt)
+    clear.operator('xivgate_rbb.clear_cache', text='Очистить данные модели', icon='TRASH')
+    layout.operator('xivgate_rbb.export_logs', icon='EXPORT')
+
+
+def draw_updates(layout, props, context):
+    update = layout.box()
+    update.label(text='AGR Revit Bridge ' + updater.current_version())
+    check = update.row(align=True)
+    check.enabled = not updater.STATE.busy
+    check.operator('xivgate_rbb.check_update', text='Получить версии', icon='FILE_REFRESH')
+    check.operator('wm.url_open', text='', icon='URL').url = 'https://github.com/' + updater.updates.REPOSITORY
+    channels = update.column()
+    channels.enabled = not updater.STATE.busy
+    channels.prop(props, 'release_channel', expand=True)
+    if updater.STATE.releases:
+        channels.prop(props, 'release_version')
+    if props.release_channel == 'early':
+        _wrapped(update, 'Ранний доступ: возможны ошибки', context, icon='ERROR')
+    info = updater.info_for_props(props)
+    if updater._installable(info):
+        install = update.row()
+        install.enabled = not props.busy and not updater.STATE.busy and runtime.STATE.action is None
+        install.operator('xivgate_rbb.install_update', text='Установить ' + info['version'], icon='IMPORT')
+    _wrapped(update, updater.STATE.message, context)
 
 
 class RBB_PT_panel(bpy.types.Panel):
@@ -1086,12 +1114,6 @@ class RBB_PT_panel(bpy.types.Panel):
         version.operator('xivgate_rbb.auto_revit',text='Авто',icon='VIEWZOOM')
         if info and info['year'] and selected and selected['year']<info['year']:
             _wrapped(files,f"Файл сохранён в Revit {info['year']}; выбранная версия старше и не сможет его открыть.",context,icon='ERROR')
-        if props.overwrite_source:
-            _wrapped(files, 'Оригинал будет заменён подготовленной копией, в том числе найденной в дате.', context, icon='ERROR')
-        if props.prepared_copy_date and props.reuse_prepared_model:
-            files.label(text='Копия: ' + props.prepared_copy_date)
-        if props.prepared_copy_stale and props.reuse_prepared_model:
-            _wrapped(files, 'Копия отличается от текущего RVT.', context, icon='INFO')
         row = files.row(align=True)
         row.operator('xivgate_rbb.scan', text='Получить список', icon='VIEWZOOM')
         box = layout.box()
@@ -1118,15 +1140,13 @@ class RBB_PT_panel(bpy.types.Panel):
             selection.label(text=f'Выбрано: {props.selected_count} / {len(props.elements)}')
         settings = layout.column()
         settings.enabled = not props.busy and not runtime.MAINTENANCE
-        settings.prop(props, 'show_import_settings', icon='TRIA_DOWN' if props.show_import_settings else 'TRIA_RIGHT', emboss=False)
-        if props.show_import_settings:
-            draw_import_settings(settings, props)
-        settings.prop(props, 'show_program_settings', icon='TRIA_DOWN' if props.show_program_settings else 'TRIA_RIGHT', emboss=False)
-        if props.show_program_settings:
-            draw_program_settings(settings, props, context)
-        action = layout.row()
-        action.enabled = not runtime.MAINTENANCE and not props.busy and bool(props.catalog_source) and props.selected_count > 0
+        draw_import_settings(settings, props)
+        action = settings.row()
+        action.enabled = bool(props.catalog_source) and props.selected_count > 0
         action.operator('xivgate_rbb.import_selected', text='Обновить импорт' if props.import_id else 'Импортировать выбранное', icon='IMPORT')
+        settings.prop(props, 'show_advanced', icon='TRIA_DOWN' if props.show_advanced else 'TRIA_RIGHT', emboss=False)
+        if props.show_advanced:
+            draw_advanced_settings(settings, props)
         if props.result_collection:
             _wrapped(layout, props.result_collection, context, icon='OUTLINER_COLLECTION')
             if props.result_source_placements>props.result_placements:
@@ -1141,26 +1161,14 @@ class RBB_PT_panel(bpy.types.Panel):
             rename.operator('xivgate_rbb.readable_names', icon='SORTALPHA')
         if props.warning_count:
             layout.operator('xivgate_rbb.warnings', text=f'Отчёт: {props.warning_count} записей', icon='INFO')
-        layout.operator('xivgate_rbb.export_logs', icon='EXPORT')
-        update = layout.box()
-        update.label(text='AGR Revit Bridge ' + updater.current_version())
-        check = update.row(align=True)
-        check.enabled = not updater.STATE.busy
-        check.operator('xivgate_rbb.check_update', text='Получить версии', icon='FILE_REFRESH')
-        check.operator('wm.url_open', text='', icon='URL').url = 'https://github.com/' + updater.updates.REPOSITORY
-        channels = update.column()
-        channels.enabled = not updater.STATE.busy
-        channels.prop(props, 'release_channel', expand=True)
-        if updater.STATE.releases:
-            channels.prop(props, 'release_version')
-        if props.release_channel == 'early':
-            _wrapped(update, 'Ранний доступ: возможны ошибки', context, icon='ERROR')
-        info = updater.info_for_props(props)
-        if updater._installable(info):
-            install = update.row()
-            install.enabled = not props.busy and not updater.STATE.busy and runtime.STATE.action is None
-            install.operator('xivgate_rbb.install_update', text='Установить ' + info['version'], icon='IMPORT')
-        _wrapped(update, updater.STATE.message, context)
+        program = layout.column()
+        program.enabled = not props.busy and not runtime.MAINTENANCE
+        program.prop(props, 'show_program_settings', icon='TRIA_DOWN' if props.show_program_settings else 'TRIA_RIGHT', emboss=False)
+        if props.show_program_settings:
+            draw_program_settings(program, props, context)
+        layout.prop(props, 'show_updates', icon='TRIA_DOWN' if props.show_updates else 'TRIA_RIGHT', emboss=False)
+        if props.show_updates:
+            draw_updates(layout, props, context)
 
 
 @persistent
@@ -1177,6 +1185,8 @@ def _load_post(*args):
         props=scene.xivgate_revit_bridge
         if not props.is_property_set('import_mode'):
             props.import_mode='INSTANCES' if props.preserve_instances else 'OBJECTS'
+        if props.import_textures != props.import_materials:
+            props.import_textures = props.import_materials
         sync_groups(scene.xivgate_revit_bridge)
         align_scene_previews(scene.xivgate_revit_bridge)
 

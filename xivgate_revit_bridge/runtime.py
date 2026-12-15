@@ -399,7 +399,10 @@ def begin_scan(scene, *, auto_import=False):
     if STATE.worker is None or STATE.worker.poll() is not None:
         STATE.session = JobSession.create(cache)
         STATE.worker = WorkerProcess()
-    request = STATE.session.request('scan', source_rvt=str(source), options={'load_links': props.load_links, **preparation_options(props)})
+    options = preparation_options(props)
+    if auto_import and STATE.force_refresh:
+        options['reuse_prepared_model'] = False
+    request = STATE.session.request('scan', source_rvt=str(source), options={'load_links': props.load_links, **options})
     STATE.request_id = request['request_id']
     STATE.action = 'scan'
     STATE.started = time.monotonic()
@@ -424,6 +427,7 @@ def _load_catalog(path):
     catalog = annotate_catalog(catalog)
     props = STATE.props
     provenance = catalog.get('source', {})
+    props.catalog_source_sha256 = provenance.get('sha256') or STATE.scanned_source_hash
     props.catalog_preparation_options = preparation_key(props)
     props.catalog_revision = provenance.get('prepared_sha256') or provenance.get('sha256') or STATE.scanned_source_hash
     props.catalog_dependencies_json = json.dumps(provenance.get('dependencies', []), sort_keys=True)
@@ -481,7 +485,11 @@ def begin_export(scene, *, force_refresh=False, _dependency_retry=False):
     source = Path(bpy.path.abspath(props.source_rvt)).resolve()
     if source != Path(props.catalog_source):
         raise ValueError('Файл RVT изменён в панели; сначала получите новый список')
-    if props.catalog_preparation_options and props.catalog_preparation_options != preparation_key(props):
+    STATE.force_refresh = force_refresh
+    source_hash = source_sha256(source)
+    if props.catalog_source_sha256 != source_hash or props.catalog_preparation_options != preparation_key(props):
+        if _dependency_retry:
+            raise RuntimeError('RVT изменяется во время чтения. Завершите сохранение и повторите импорт.')
         begin_scan(scene, auto_import=True)
         return
     from .core.model_lifecycle import dependencies_current
@@ -510,7 +518,6 @@ def begin_export(scene, *, force_refresh=False, _dependency_retry=False):
         STATE.force_scan_done = False
     STATE.delta_ids = None
     STATE.file_root = None
-    source_hash = source_sha256(source)
     STATE.pending_snapshot_context = json.dumps(dict(format='native_family_v1', preparation=preparation_key(props), revision=props.catalog_revision, source=str(source), sha256=source_hash,
         exe=os.path.normcase(str(Path(bpy.path.abspath(props.revit_exe)).resolve())), detail=props.detail_level, curve_detail=props.curve_detail), sort_keys=True)
     import_mode=settings_mode(props)
@@ -526,7 +533,9 @@ def begin_export(scene, *, force_refresh=False, _dependency_retry=False):
                             'center_model': props.center_model, 'instance_tolerance_mm': props.instance_tolerance_mm,
                             'use_revit_instances': props.use_revit_instances,
                             'filter_remote_geometry': props.filter_remote_geometry}
-    same_context = props.catalog_dependencies_verified and props.import_id and props.import_context_json == STATE.pending_context
+    from .core.export_cache import texture_state_current
+    textures_current = texture_state_current(props.import_dependencies_json)
+    same_context = textures_current and props.catalog_dependencies_verified and props.import_id and props.import_context_json == STATE.pending_context
     if not force_refresh and same_context:
         from .blender_import import apply_selection, OWNER, ROOT_FLAG, AVAILABLE_IDS, SELECTION
         with bpy.context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
@@ -548,7 +557,7 @@ def begin_export(scene, *, force_refresh=False, _dependency_retry=False):
                 pass  # Unknown metadata requires a complete source refresh.
     from .workflow import cache_root
     from .core.export_cache import export_signature, lookup_export
-    if (not force_refresh and props.import_id and props.catalog_dependencies_verified
+    if (not force_refresh and textures_current and props.import_id and props.catalog_dependencies_verified
             and props.import_snapshot_context_json == STATE.pending_snapshot_context
             and props.import_manifest_path):
         from .core.export_cache import lookup_snapshot, snapshot_subset_compatible
@@ -579,7 +588,7 @@ def begin_export(scene, *, force_refresh=False, _dependency_retry=False):
     STATE.cache_index = cache_root(props) / 'last_export.json'
     STATE.cache_signature = export_signature(source, ids, props.detail_level, key, '.'.join(map(str, bl_info['version'])), curve_detail=props.curve_detail)
     STATE.cache_signature = hashlib.sha256((STATE.cache_signature + preparation_key(props) + props.catalog_revision).encode()).hexdigest()
-    if not force_refresh and STATE.delta_ids is None and props.reuse_export_cache and props.catalog_dependencies_verified:
+    if not force_refresh and STATE.delta_ids is None and props.catalog_dependencies_verified:
         manifest = lookup_export(STATE.cache_index, STATE.cache_signature)
         if manifest is not None:
             STATE.scene = scene
@@ -667,6 +676,8 @@ def _start_conversion(manifest):
 def _apply_import():
     from .blender_import import import_result
     props = STATE.props
+    if source_sha256(Path(props.catalog_source)) != props.catalog_source_sha256:
+        raise RuntimeError('Исходный RVT изменился во время выгрузки. Повторите импорт для чтения новой версии.')
     _message('IMPORTING', 'Создание проверенного результата Blender…', busy=True, progress=0.9)
     with bpy.context.temp_override(scene=STATE.scene, view_layer=STATE.scene.view_layers[0]):
         kwargs = dict(preserve_instances=STATE.pending_options['preserve_instances'],
@@ -684,6 +695,9 @@ def _apply_import():
     props.import_id = result['import_id']
     props.import_source = props.catalog_source
     props.import_context_json = STATE.pending_context
+    from .core.export_cache import capture_texture_state
+    props.import_dependencies_json = capture_texture_state(
+        STATE.conversion_manifest, props.import_dependencies_json if STATE.delta_ids is not None else None)
     if STATE.delta_ids is None and STATE.conversion_manifest is not None:
         props.import_manifest_path = str(STATE.conversion_manifest)
         props.import_snapshot_context_json = STATE.pending_snapshot_context
@@ -721,27 +735,24 @@ def _apply_import():
         from .workflow import cache_root, prepare_automatic_cleanup
         try:
             atomic_write_json(STATE.session.directory / IMPORTED_MARKER, job_identity(STATE.session.session_id))
-            if not props.keep_temporary_data:
-                prepare_automatic_cleanup(STATE.scene, cache_root(props))
             if STATE.worker is not None and STATE.worker.poll() is None:
                 protected_input = []
-                if props.keep_temporary_data:
-                    native_source = (read_json(STATE.conversion_manifest) or {}).get('source')
-                    fallback = native_source.get('preserve_prepared_input') if isinstance(native_source, dict) else None
-                    if not isinstance(fallback, str) or fallback != '':
-                        # A failed publication must never discard the sole upgraded model.
-                        # Protect the whole owned input tree on malformed/unavailable metadata.
-                        protected_input.append(STATE.session.directory / 'input')
-                        _warnings(raw_values(props.warnings) + ['Готовая рабочая копия RVT оставлена в input: публикация повторного кэша не подтверждена.'])
+                native_source = (read_json(STATE.conversion_manifest) or {}).get('source')
+                fallback = native_source.get('preserve_prepared_input') if isinstance(native_source, dict) else None
+                if not isinstance(fallback, str) or fallback != '':
+                    # A failed publication must never discard the sole upgraded model.
+                    # Protect the whole owned input tree on malformed/unavailable metadata.
+                    protected_input.append(STATE.session.directory / 'input')
+                    _warnings(raw_values(props.warnings) + ['Готовая рабочая копия RVT оставлена в input: публикация повторного кэша не подтверждена.'])
                 request = STATE.session.request('shutdown')
                 STATE.cleanup_protected_input = protected_input
                 STATE.cleanup_root, STATE.cleanup_summary = cache_root(props), summary
-                STATE.cleanup_keep = props.keep_temporary_data
+                STATE.cleanup_keep = True
                 STATE.cleanup_request = (STATE.session.session_id, request['request_id'])
                 STATE.request_id = request['request_id']
                 STATE.action, STATE.started = 'shutdown', time.monotonic()
                 _message('CLOSING', 'Импорт завершён; закрытие рабочего Revit и очистка временных копий', busy=True)
-            elif not props.keep_temporary_data:
+            else:
                 _warnings(raw_values(props.warnings) + ['Временные файлы сохранены: штатное завершение Revit не подтверждено.'])
         except (OSError, ValueError, RuntimeError) as error:
             _warnings(raw_values(props.warnings) + ['Импорт сохранён; временные файлы оставлены: ' + str(error)])

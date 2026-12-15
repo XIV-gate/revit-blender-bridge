@@ -25,6 +25,16 @@ static class PreparedModelCacheTests
         try {
             Protocol.Atomic(Path.Combine(job, ".agr_revit_bridge_job.json"), new { schema = 1, package_id = "xivgate_revit_bridge", session_id = session });
             File.WriteAllBytes(source, new byte[] { 1, 2, 3, 4 });
+            string snapshot = Path.Combine(input, "saved.rvt");
+            using (var editor = new FileStream(source, FileMode.Open, FileAccess.ReadWrite, FileShare.Read)) {
+                string savedHash = SourceSnapshot.Copy(source, snapshot);
+                Check(File.ReadAllBytes(snapshot).SequenceEqual(new byte[] { 1, 2, 3, 4 }), "open editor permits saved snapshot");
+                editor.WriteByte(9); editor.Flush();
+                Reject(() => SourceSnapshot.Verify(source, savedHash), "same-size edit during capture");
+                editor.Position = 0; editor.WriteByte(1);
+            }
+            using (var locked = new FileStream(source, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                Reject(() => SourceSnapshot.Copy(source, snapshot + ".blocked"), "exclusive lock fails safely");
             PreparedModelCache.Entry Publish() => PreparedModelCache.Publish(job, source, hash, "2019", "2024", "24.2.20", new[] { "upgrade warning" }, new object[] { new { stage = "open", description = "detail" } }, sourceIdentity: new string('c', 64));
             Check(PreparedModelCache.TryGet(job, hash, "2024", "24.2.20") == null, "absent cache misses");
             Directory.CreateDirectory(cache); File.WriteAllText(Path.Combine(cache, "foreign.txt"), "user data");
@@ -40,8 +50,8 @@ static class PreparedModelCacheTests
             string ready = Path.Combine(first.Directory, ".agr_revit_bridge_prepared.json"), original = File.ReadAllText(ready);
             Check(Publish().Directory == first.Directory && File.ReadAllText(ready) == original && Directory.GetDirectories(cache).Length == 1, "repeat publish never rewrites immutable entry");
             Check(PreparedModelCache.TryGet(job, other, "2024", "24.2.20") == null, "source mismatch");
-            Check(PreparedModelCache.TryGet(job, other, "2024", "24.2.20", true, new string('c', 64))?.ModelPath == first.ModelPath, "explicit reuse ignores changed source");
-            Check(PreparedModelCache.TryGet(job, other, "2024", "24.2.20", true, new string('d',64)) == null, "a shared cache cannot substitute another source model");
+            Check(PreparedModelCache.TryGet(job, other, "2024", "24.2.20", new string('c', 64)) == null, "same path never overrides changed source");
+            Check(PreparedModelCache.TryGet(job, other, "2024", "24.2.20", new string('d',64)) == null, "a shared cache cannot substitute another source model");
             var refreshed = PreparedModelCache.Publish(job, source, hash, "2019", "2024", "24.2.20", Array.Empty<string>(), Array.Empty<object>(), true, new string('c',64));
             Check(refreshed.Directory != first.Directory, "force refresh writes a new verified copy");
             first = refreshed;
@@ -88,7 +98,7 @@ static class PreparedModelCacheTests
 
             string sameHash = new string('f',64), identityA = new string('1',64), identityB = new string('2',64);
             var modelA = PreparedModelCache.Publish(job, source, sameHash, "2023", "2024", "24.2.20", Array.Empty<string>(), Array.Empty<object>(), true, identityA);
-            Check(PreparedModelCache.TryGet(job,sameHash,"2024","24.2.20",false,identityB) == null, "same bytes do not substitute another source path");
+            Check(PreparedModelCache.TryGet(job,sameHash,"2024","24.2.20",identityB) == null, "same bytes do not substitute another source path");
             var modelB = PreparedModelCache.Publish(job, source, sameHash, "2023", "2024", "24.2.20", Array.Empty<string>(), Array.Empty<object>(), true, identityB);
             Check(File.Exists(modelA.ModelPath) && File.Exists(modelB.ModelPath), "pruning preserves identical bytes belonging to another origin");
             string invalidMarker = Path.Combine(modelA.Directory, ".agr_revit_bridge_prepared.json");
@@ -99,7 +109,7 @@ static class PreparedModelCacheTests
             string recoveryHash = new string('8',64), recoveryIdentity = new string('9',64);
             var recovery = PreparedModelCache.Publish(job, source, recoveryHash, "2023", "2024", "24.2.20", Array.Empty<string>(), Array.Empty<object>(), true, recoveryIdentity, dependenciesVerified:false);
             Check(File.Exists(recovery.ModelPath), "costly upgraded model is retained even without verifiable external files");
-            Check(PreparedModelCache.TryGet(job,recoveryHash,"2024","24.2.20",false,recoveryIdentity) == null, "recovery-only model is never silently reused");
+            Check(PreparedModelCache.TryGet(job,recoveryHash,"2024","24.2.20",recoveryIdentity) == null, "recovery-only model is never silently reused");
             var recovery2 = PreparedModelCache.Publish(job, source, recoveryHash, "2023", "2024", "24.2.20", Array.Empty<string>(), Array.Empty<object>(), true, recoveryIdentity, dependenciesVerified:false);
             Check(!File.Exists(recovery.ModelPath) && File.Exists(recovery2.ModelPath), "recovery snapshots do not accumulate duplicates");
 

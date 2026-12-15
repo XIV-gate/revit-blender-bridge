@@ -33,8 +33,8 @@ internal sealed class GeometryExporter : IPhotoRenderContext
     readonly Dictionary<string, string?> textureCache = new(StringComparer.OrdinalIgnoreCase);
     sealed record CacheDependency(string path, string sha256, long size);
     readonly SortedDictionary<string, CacheDependency> cacheDependencies = new(StringComparer.OrdinalIgnoreCase);
-    bool unresolvedTextures;
-    List<string>? textureFiles;
+    bool unresolvedTextures, relocatedTextures;
+    TextureLookup? textureLookup;
     long material = -1, triangles, visitedElements, materialCallbacks;
     readonly int curveDetail;
     readonly HashSet<long> isolation = new();
@@ -171,7 +171,7 @@ internal sealed class GeometryExporter : IPhotoRenderContext
             try { externalReferences = ExternalFileUtils.GetAllExternalFileReferences(doc).Count > 0; }
             catch (Exception ex) { externalReferences = true; warnings.Add("Невозможно подтвердить отсутствие внешних зависимостей для кэша: " + ex.Message); }
             var result = new { schema = 1, units = "metres", up = "Z", source, layout = "triangle_soup_float32_position_normal_uv_then_int64_material_per_triangle",
-                cache_dependencies = context.cacheDependencies.Values.ToArray(), cache_reusable = !context.unresolvedTextures && !externalReferences,
+                cache_dependencies = context.cacheDependencies.Values.ToArray(), cache_reusable = !context.unresolvedTextures && !context.relocatedTextures && !externalReferences,
                 summary = new { family_detail = detail, curve_detail = curveDetail, occurrences = context.occurrences.Count, prototypes = context.prototypes.Count, triangles = context.triangles, materials = context.materials.Count, bytes, visited_elements = context.visitedElements, material_callbacks = context.materialCallbacks, isolated_elements = context.isolation.Count },
                 prototypes = context.prototypes, occurrences = context.occurrences, materials = context.materials, warnings };
             // Directory is a new revision and never reused; only the manifest is promoted last.
@@ -369,36 +369,43 @@ internal sealed class GeometryExporter : IPhotoRenderContext
             transparency = node.Transparency, smoothness = node.Smoothness, properties = props, textures, base_texture = baseTexture, uv_sensitive = uvSensitive,
             signature_sha256 = Compat.Hex(Compat.Sha256(System.Text.Encoding.UTF8.GetBytes(signature))).ToLowerInvariant() };
     }
+    TextureLookup CreateTextureLookup()
+    {
+        var libraryRoots = new[] { Environment.SpecialFolder.CommonProgramFiles, Environment.SpecialFolder.CommonProgramFilesX86 }
+            .Select(folder => Environment.GetFolderPath(folder)).Where(path => path.Length > 0)
+            .Select(path => Path.Combine(path, "Autodesk Shared", "Materials", "Textures"));
+        string roaming = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        string[] additionalRoots = Array.Empty<string>();
+        if (roaming.Length > 0) {
+            string ini = Path.Combine(roaming, "Autodesk", "Revit", doc.Application.VersionName, "Revit.ini");
+            using var process = System.Diagnostics.Process.GetCurrentProcess();
+            string applicationFolder = Path.GetDirectoryName(process.MainModule?.FileName) ?? AppDomain.CurrentDomain.BaseDirectory;
+            additionalRoots = TextureLookup.ReadRenderRoots(ini, applicationFolder);
+        }
+        return new TextureLookup(sourceDirectory, libraryRoots, additionalRoots);
+    }
+
     string? CopyTexture(string raw)
     {
         if (textureCache.TryGetValue(raw, out var cached)) return cached;
         string source = Environment.ExpandEnvironmentVariables(raw.Split('|')[0].Trim());
         if (string.IsNullOrWhiteSpace(source)) { textureCache[raw] = null; return null; }
-        // No downloads or network searches. Explicit network assets are reported as unavailable.
-        if (source.StartsWith("\\\\", StringComparison.Ordinal) || source.Contains("://", StringComparison.Ordinal)) {
-            unresolvedTextures = true; warnings.Add("Сетевая текстура не скопирована: " + raw); textureCache[raw] = null; return null;
-        }
-        string[] libraryRoots = {
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonProgramFiles), "Autodesk Shared", "Materials", "Textures"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonProgramFilesX86), "Autodesk Shared", "Materials", "Textures")
-        };
-        string? found = TextureLookup.Exact(source, sourceDirectory, libraryRoots, out bool exactAmbiguous);
-        if (exactAmbiguous) {
-            unresolvedTextures = true; warnings.Add("Различающиеся текстуры в библиотеках по одному точному пути: " + raw); textureCache[raw] = null; return null;
-        }
+        textureLookup ??= CreateTextureLookup();
+        string? found = textureLookup.Resolve(source, out var match);
         if (found == null) {
-            if (textureFiles == null) {
-                textureFiles = new();
-                foreach (string baseDir in libraryRoots) {
-                    if (!Directory.Exists(baseDir)) continue;
-                    try { textureFiles.AddRange(Directory.EnumerateFiles(baseDir, "*", SearchOption.AllDirectories).Take(50000)); } catch (Exception e) { warnings.Add("Поиск текстур: " + e.Message); }
-                }
-            }
-            string besideSource = Path.Combine(sourceDirectory, Path.GetFileName(source));
-            found = TextureLookup.UniqueBasename(source, textureFiles.Concat(File.Exists(besideSource) ? new[] { besideSource } : Array.Empty<string>()), out bool basenameAmbiguous);
-            if (basenameAmbiguous) warnings.Add("Неоднозначное имя текстуры; требуется исходный путь: " + raw);
+            unresolvedTextures = true;
+            warnings.Add((match switch {
+                TextureLookup.Match.Ambiguous => "Неоднозначный путь к текстуре; укажите исходный файл: ",
+                TextureLookup.Match.SearchIncomplete => "Поиск текстуры прерван из-за ограничения обхода или ошибки доступа; укажите исходный файл: ",
+                TextureLookup.Match.Network => "Сетевая текстура не скопирована: ",
+                _ => "Текстура не найдена: ",
+            }) + raw);
+            textureCache[raw] = null;
+            return null;
         }
-        if (found == null) { unresolvedTextures = true; warnings.Add("Текстура не найдена: " + raw); textureCache[raw] = null; return null; }
+        // A newly added candidate or a change to Revit.ini can change a relocated match.
+        // The persistent export cache only validates the files copied on the previous run.
+        relocatedTextures |= match == TextureLookup.Match.Relocated;
         try {
             using var input = new FileStream(found, FileMode.Open, FileAccess.Read, FileShare.Read);
             string hash = Compat.Hex(Compat.Sha256(input)).ToLowerInvariant(); input.Position = 0;

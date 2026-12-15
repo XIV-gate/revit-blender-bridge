@@ -55,6 +55,74 @@ static class ProtocolTests
         Check(TextureProperty.IsBitmap("bitmap", "missing.texture"), "bitmap semantic keys retain unsupported or missing file references");
         Check(!TextureProperty.IsBitmap("bitmap", "  "), "empty bitmap references are not textures");
     }
+    static void TextureProjectLookupRegression(string root, string model)
+    {
+        string CreateTexture(params string[] parts)
+        {
+            string path = Path.Combine(parts);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllBytes(path, new byte[] { 1 });
+            return path;
+        }
+
+        string project = CreateTexture(model, "Data", "Textures", "pavers", "stone.png");
+        CreateTexture(model, "vendor", "oldpavers", "stone.png");
+        string direct = CreateTexture(model, "stone.png");
+        string retained = CreateTexture(model, "model.Data", "textures", "from-cache.png");
+        CreateTexture(root, "adjacent", "other-project.png");
+        string old = Path.Combine(root, "former-location", "pavers", "stone.png");
+        var lookup = new TextureLookup(model, Array.Empty<string>(), Array.Empty<string>());
+        Check(lookup.Resolve("stone.png", out var match) == direct && match == TextureLookup.Match.Exact, "path relative to original RVT wins over indexed matches");
+        Check(lookup.Resolve(old, out match) == project && match == TextureLookup.Match.Relocated, "whole path segments decide the longest shared suffix");
+        Check(lookup.Resolve(retained, out match) == null && match == TextureLookup.Match.Missing, "sidecar cannot produce an exact or fallback match");
+        Check(lookup.Resolve("other-project.png", out match) == null && match == TextureLookup.Match.Missing, "the project index does not visit sibling folders");
+        Check(lookup.Resolve("//server/share/pavers/stone.png", out match) == null && match == TextureLookup.Match.Network, "network source cannot trigger local substitution");
+
+        CreateTexture(model, "vendor", "pavers", "stone.png");
+        Check(lookup.Resolve(old, out _) == project, "fallback index is reused during an export");
+        var next = new TextureLookup(model, Array.Empty<string>(), Array.Empty<string>());
+        Check(next.Resolve(old, out match) == null && match == TextureLookup.Match.Ambiguous, "equal suffix candidates make the next export ambiguous");
+        var limited = new TextureLookup(model, Array.Empty<string>(), Array.Empty<string>(), maximumEntries: 1);
+        Check(limited.Resolve(old, out match) == null && match == TextureLookup.Match.SearchIncomplete, "truncated index cannot claim a unique match");
+        Check(limited.Resolve("stone.png", out match) == direct && match == TextureLookup.Match.Exact, "exact path is still usable after a bounded scan");
+        var drive = new TextureLookup(Path.GetPathRoot(root)!, Array.Empty<string>(), Array.Empty<string>(), maximumEntries: 1);
+        Check(drive.Resolve(Guid.NewGuid().ToString("N") + ".png", out match) == null && match == TextureLookup.Match.Missing, "the volume root is never recursively indexed");
+
+        string appFolder = Path.Combine(root, "Revit program");
+        Directory.CreateDirectory(appFolder);
+        string renderOne = CreateTexture(root, "Текстуры", "configured.png");
+        string renderTwo = CreateTexture(root, "Other Assets", "configured.png");
+        string ini = Path.Combine(root, "profile", "Revit.ini");
+        Directory.CreateDirectory(Path.GetDirectoryName(ini)!);
+        File.WriteAllLines(ini, new[] { "[Other]", @"AdditionalRenderAppearancePaths=..\ignored", "[Directories]",
+            @"; AdditionalRenderAppearancePaths=..\ignored",
+            " additionalrenderappearancepaths = \"../Текстуры\" | " + Path.GetDirectoryName(renderTwo) + @" | ..\Текстуры | \\server\share" },
+            System.Text.Encoding.Unicode);
+        var renderRoots = TextureLookup.ReadRenderRoots(ini, appFolder);
+        Check(renderRoots.SequenceEqual(new[] { Path.GetDirectoryName(renderOne), Path.GetDirectoryName(renderTwo) }), "read ordered absolute and Revit-relative rendering roots");
+        var configured = new TextureLookup(model, Array.Empty<string>(), renderRoots);
+        Check(configured.Resolve("configured.png", out match) == renderOne && match == TextureLookup.Match.Relocated, "Revit.ini search follows the configured order");
+        Check(configured.Resolve(renderTwo, out match) == renderTwo && match == TextureLookup.Match.Exact, "an exact path takes precedence over Revit.ini order");
+
+        string outside = CreateTexture(root, "outside-junction", "escaped.png");
+        string junction = Path.Combine(model, "junction");
+        var start = new System.Diagnostics.ProcessStartInfo("cmd.exe", "/d /v:off /c mklink /J \"%BRIDGE_TEXTURE_JUNCTION%\" \"%BRIDGE_TEXTURE_JUNCTION_TARGET%\"") {
+            UseShellExecute = false, CreateNoWindow = true,
+        };
+        start.EnvironmentVariables["BRIDGE_TEXTURE_JUNCTION"] = junction;
+        start.EnvironmentVariables["BRIDGE_TEXTURE_JUNCTION_TARGET"] = Path.GetDirectoryName(outside)!;
+        try {
+            using var command = System.Diagnostics.Process.Start(start)!;
+            command.WaitForExit();
+            Check(command.ExitCode == 0, "test junction was created");
+            var linked = new TextureLookup(model, Array.Empty<string>(), Array.Empty<string>());
+            Check(linked.Resolve("escaped.png", out match) == null && match == TextureLookup.Match.Missing, "project index does not follow junctions");
+            Check(linked.Resolve(Path.Combine(junction, "escaped.png"), out match) == null && match == TextureLookup.Match.Missing, "direct lookup rejects junctions");
+        } finally {
+            if (Directory.Exists(junction)) Directory.Delete(junction);
+        }
+    }
+
     static void NativeInstanceRegression()
     {
         var valid = new NativeInstancePolicy(true);
@@ -285,20 +353,22 @@ static class ProtocolTests
                 File.WriteAllBytes(concrete3, new byte[] { 3, 3 }); File.WriteAllBytes(concrete1, new byte[] { 1, 1 }); File.WriteAllBytes(gravel1, new byte[] { 1, 2 });
                 string oldConcrete = Path.Combine(textureRoot, "missing", "Autodesk Shared", "Materials", "Textures", "3", "Mats", concrete);
                 string oldGravel = Path.Combine(textureRoot, "missing", "Autodesk Shared", "Materials", "Textures", "1", "Mats", gravel);
-                Check(TextureLookup.Exact(oldConcrete, modelFolder, new[] { native, x86 }, out bool ambiguous) == concrete3 && !ambiguous, "relocate x86 Concrete by exact version 3 suffix");
-                Check(TextureLookup.Exact(oldGravel.Replace('\\', '/'), modelFolder, new[] { native, x86 }, out ambiguous) == gravel1 && !ambiguous, "relocate Gravel with mixed slash style");
-                Check(TextureLookup.Exact(oldConcrete.Replace("Autodesk Shared", "AUTODESK SHARED"), modelFolder, new[] { native, x86 }, out ambiguous) == concrete3, "library marker is case insensitive");
-                Check(TextureLookup.Exact(Path.Combine("3", "Mats", concrete), modelFolder, new[] { native, x86 }, out ambiguous) == concrete3, "relative library suffix preserves resolution version");
-                Check(TextureLookup.Exact(concrete1, modelFolder, new[] { native, x86 }, out ambiguous) == concrete1, "existing exact source takes precedence");
+                var lookup = new TextureLookup(modelFolder, new[] { native, x86 }, Array.Empty<string>());
+                Check(lookup.Resolve(oldConcrete, out var match) == concrete3 && match == TextureLookup.Match.Relocated, "relocate x86 Concrete by exact version 3 suffix");
+                Check(lookup.Resolve(oldGravel.Replace('\\', '/'), out match) == gravel1 && match == TextureLookup.Match.Relocated, "relocate Gravel with mixed slash style");
+                Check(lookup.Resolve(oldConcrete.Replace("Autodesk Shared", "AUTODESK SHARED"), out _) == concrete3, "library marker is case insensitive");
+                Check(lookup.Resolve(Path.Combine("3", "Mats", concrete), out _) == concrete3, "relative library suffix preserves resolution version");
+                Check(lookup.Resolve(concrete1, out match) == concrete1 && match == TextureLookup.Match.Exact, "existing exact source takes precedence");
                 string missingVersion = oldConcrete.Replace(Path.DirectorySeparatorChar + "3" + Path.DirectorySeparatorChar, Path.DirectorySeparatorChar + "2" + Path.DirectorySeparatorChar);
-                Check(TextureLookup.Exact(missingVersion, modelFolder, new[] { native, x86 }, out ambiguous) == null && !ambiguous, "missing version is never silently changed to another quality");
-                Check(TextureLookup.UniqueBasename(concrete, new[] { concrete1, concrete3 }, out ambiguous) == null && ambiguous, "duplicate resolution basenames remain ambiguous");
-                Check(TextureLookup.UniqueBasename(gravel, new[] { concrete1, concrete3, gravel1 }, out ambiguous) == gravel1 && !ambiguous, "unique basename fallback remains available");
+                Check(lookup.Resolve(missingVersion, out match) == null && match == TextureLookup.Match.Missing, "missing version is never silently changed to another quality");
+                Check(lookup.Resolve(concrete, out match) == null && match == TextureLookup.Match.Ambiguous, "duplicate resolution basenames remain ambiguous");
+                Check(lookup.Resolve(gravel, out match) == gravel1 && match == TextureLookup.Match.Relocated, "unique basename fallback remains available");
                 string mirror = Path.Combine(x86, "3", "Mats", concrete); Directory.CreateDirectory(Path.GetDirectoryName(mirror)!);
                 File.WriteAllBytes(mirror, new byte[] { 3, 3 });
-                Check(TextureLookup.Exact(oldConcrete, modelFolder, new[] { native, x86 }, out ambiguous) == concrete3 && !ambiguous, "identical exact library mirrors are interchangeable");
+                Check(lookup.Resolve(oldConcrete, out match) == concrete3 && match == TextureLookup.Match.Relocated, "identical exact library mirrors are interchangeable");
                 File.WriteAllBytes(mirror, new byte[] { 9, 9 });
-                Check(TextureLookup.Exact(oldConcrete, modelFolder, new[] { native, x86 }, out ambiguous) == null && ambiguous, "conflicting exact library copies are not guessed");
+                Check(lookup.Resolve(oldConcrete, out match) == null && match == TextureLookup.Match.Ambiguous, "conflicting exact library copies are not guessed");
+                TextureProjectLookupRegression(textureRoot, modelFolder);
             } finally {
                 // Delete only this uniquely named fixture below the caller-approved output directory.
                 if (!Path.GetFullPath(textureRoot).StartsWith(Compat.TrimSeparator(root) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) throw new IOException("Unsafe fixture cleanup path");

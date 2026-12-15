@@ -200,11 +200,8 @@ internal sealed class WorkerImplementation : IExternalApplication
         if (string.Equals(Path.GetFullPath(source), copy, StringComparison.OrdinalIgnoreCase)) throw new IOException("Копия совпадает с исходным RVT.");
         if (document != null) { document.Close(false); document = null; }
         Directory.CreateDirectory(Path.GetDirectoryName(copy)!);
-        // Open source read-only at the OS level. Hash precisely the copied stream.
-        using (var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read))
-        using (var output = new FileStream(copy, FileMode.CreateNew, FileAccess.Write, FileShare.None)) input.CopyTo(output);
         original = Path.GetFullPath(source);
-        using (var hashInput = File.OpenRead(copy)) originalHash = Compat.Hex(Compat.Sha256(hashInput)).ToLowerInvariant();
+        originalHash = SourceSnapshot.Copy(original, copy);
         bool links = request.TryGetProperty("options", out var opts) && opts.TryGetProperty("load_links", out var load) && load.ValueKind == JsonValueKind.True;
         bool reuse = !request.TryGetProperty("options", out var cacheOptions) || !cacheOptions.TryGetProperty("reuse_prepared_model", out var reusePrepared) || reusePrepared.ValueKind != JsonValueKind.False;
         bool keep = !request.TryGetProperty("options", out var keepOptions) || !keepOptions.TryGetProperty("keep_temporary_data", out var keepData) || keepData.ValueKind != JsonValueKind.False;
@@ -215,7 +212,7 @@ internal sealed class WorkerImplementation : IExternalApplication
         if (cacheAllowed) {
             try {
                 Status("prepared_cache", "Проверка сохранённой подготовленной модели RVT", 0.025);
-                var entry = PreparedModelCache.TryGet(root, originalHash, ui.Application.VersionNumber, ui.Application.VersionBuild, true, SourceIdentity(original));
+                var entry = PreparedModelCache.TryGet(root, originalHash, ui.Application.VersionNumber, ui.Application.VersionBuild, SourceIdentity(original));
                 if (entry != null) {
                     string cachedCopy = Protocol.Below(Path.Combine(root, "input"), Path.Combine(root, "input", Protocol.String(request, "request_id") + "-cached.rvt"));
                     using (var input = new FileStream(entry.ModelPath, FileMode.Open, FileAccess.Read, FileShare.Read))
@@ -228,7 +225,6 @@ internal sealed class WorkerImplementation : IExternalApplication
                     preparedDependencies = entry.Dependencies.Select(value => (object)value).ToArray();
                     cached = entry; copy = cachedCopy;
                     usedPreparedCache = true; preparedModelHash = entry.ModelSha256; preparedSourceHash = entry.SourceSha256; preparedDate = entry.CreatedUtc;
-                    if (preparedSourceHash != originalHash && entry.ModelSha256 != originalHash) warnings.Add("Использована ранее подготовленная копия: исходный RVT изменился. Для чтения актуального исходника выключите «Использовать подготовленную копию».");
                     if (overwrite) warnings.Add("Оригинал RVT будет заменён найденной подготовленной копией, а не обновлён из текущего оригинала.");
                     warnings.Add("Использована проверенная подготовленная копия RVT; повторное обновление формата не выполнялось.");
                     warnings.AddRange(entry.Warnings.Select(value => "При первичной подготовке: " + value));
@@ -421,6 +417,7 @@ internal sealed class WorkerImplementation : IExternalApplication
                     if (failureAbortReason.Length > 0) throw new InvalidOperationException(failureAbortReason);
                     CheckCancel();
                     if (keep) {
+                        SourceSnapshot.Verify(original, originalHash);
                         var entry = PreparedModelCache.Publish(root, copy, originalHash, sourceVersion, ui.Application.VersionNumber,
                             ui.Application.VersionBuild, warnings.ToArray(), warningRecords.ToArray(), true, SourceIdentity(original), dependencies, independent && !links);
                         preparedModelHash = entry.ModelSha256; preparedSourceHash = originalHash; preparedDate = entry.CreatedUtc;

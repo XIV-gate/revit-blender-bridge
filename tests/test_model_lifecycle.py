@@ -25,15 +25,15 @@ class ModelLifecycleTests(unittest.TestCase):
             self.assertFalse(dependencies_current([missing]))
             self.assertFalse(dependencies_current([dict(missing,path='https://example.invalid/ref')]))
 
-    def test_all_four_flags_remain_independent(self):
+    def test_legacy_flags_never_override_automatic_policy(self):
         keys = set()
         for overwrite, reuse, keep, pack in itertools.product((False, True), repeat=4):
             props = SimpleNamespace(overwrite_source=overwrite, reuse_prepared_model=reuse,
                                     keep_temporary_data=keep, pack_images=pack)
-            self.assertEqual(preparation_options(props), dict(overwrite_source=overwrite,
-                reuse_prepared_model=reuse, keep_temporary_data=keep))
+            self.assertEqual(preparation_options(props), dict(overwrite_source=False,
+                reuse_prepared_model=True, keep_temporary_data=True))
             keys.add(preparation_key(props))
-        self.assertEqual(len(keys), 8)
+        self.assertEqual(len(keys), 1)
 
     def test_unpacked_texture_is_retained_without_modifying_source(self):
         with tempfile.TemporaryDirectory() as folder:

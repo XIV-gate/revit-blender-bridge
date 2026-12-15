@@ -27,7 +27,7 @@ public static class PreparedModelCache
         public string Directory { get; internal set; } = "";
         public JsonElement[] Dependencies { get; internal set; } = Array.Empty<JsonElement>();
     }
-    public static Entry? TryGet(string jobRoot, string sourceSha, string revitYear, string revitBuild, bool ignoreSourceChanges = false, string sourceIdentity = "")
+    public static Entry? TryGet(string jobRoot, string sourceSha, string revitYear, string revitBuild, string sourceIdentity = "")
     {
         ValidateKey(sourceSha, revitYear, revitBuild);
         string root = CacheRoot(jobRoot);
@@ -47,13 +47,12 @@ public static class PreparedModelCache
                 var value = document.RootElement;
                 if (!Identity(value, "prepared_model") || (!Integer(value, "policy", 1) && !Integer(value, "policy", 2)) ||
                     Protocol.String(value, "entry_id") != id || !IsHash(Protocol.String(value, "source_sha256")) ||
-                    (!ignoreSourceChanges && Protocol.String(value, "source_sha256") != sourceSha) ||
+                    Protocol.String(value, "source_sha256") != sourceSha ||
                     Protocol.String(value, "revit_version") != revitYear || Protocol.String(value, "revit_build") != revitBuild ||
                     Protocol.String(value, "model_file") != "model.rvt") continue;
                 if (!ReadyDescriptor(value, id) || (sourceIdentity.Length > 0 && Protocol.String(value, "source_identity") != sourceIdentity)) continue;
                 string hash = Protocol.String(value, "model_sha256"), format = Protocol.String(value, "source_format");
-                if (!IsHash(hash) || (ignoreSourceChanges && Protocol.String(value, "source_sha256") != sourceSha && hash != sourceSha
-                    && (string.IsNullOrEmpty(sourceIdentity) || Protocol.String(value, "source_identity") != sourceIdentity)) || string.IsNullOrWhiteSpace(format) ||
+                if (!IsHash(hash) || string.IsNullOrWhiteSpace(format) ||
                     !value.TryGetProperty("model_bytes", out var bytes) || !bytes.TryGetInt64(out long length) || length <= 0 ||
                     !DateTimeOffset.TryParseExact(Protocol.String(value, "created_utc"), "O", CultureInfo.InvariantCulture, DateTimeStyles.None, out _) ||
                     !value.TryGetProperty("warnings", out var warnings) || warnings.ValueKind != JsonValueKind.Array || warnings.EnumerateArray().Any(x => x.ValueKind != JsonValueKind.String) ||
@@ -118,7 +117,7 @@ public static class PreparedModelCache
             Protocol.Atomic(Protocol.Below(root, Path.Combine(root, RootMarker)), new { schema = 1, package_id = Package, kind = "prepared_model_cache" });
         }
         ValidateRoot(root);
-        var existing = TryGet(jobRoot, sourceSha, revitYear, revitBuild, replaceExisting, sourceIdentity);
+        var existing = TryGet(jobRoot, sourceSha, revitYear, revitBuild, sourceIdentity);
         if (existing != null && !replaceExisting) return existing;
         string id = Guid.NewGuid().ToString("N"), directory = Protocol.Below(root, Path.Combine(root, id));
         System.IO.Directory.CreateDirectory(directory);
