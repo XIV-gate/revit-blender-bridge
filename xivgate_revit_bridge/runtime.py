@@ -198,6 +198,8 @@ def _message(state, message, *, busy=False, progress=None, timing_stage=None):
     _record_stage(timing_stage or state.lower(), terminal=not busy)
     props = STATE.props
     props.status = state
+    if state in {'READY', 'DONE'} and any(w.message.startswith('Восстановление выреза:') for w in props.warnings):
+        message += ' В рабочей копии исключён элемент группы. Проверьте отчёт.'
     props.message = message
     props.busy = busy
     if progress is not None:

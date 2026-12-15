@@ -32,6 +32,11 @@ internal sealed class WorkerImplementation : IExternalApplication
     DateTime nextPoll;
     DateTime nextCancelPoll;
     bool cancellationCached;
+    long removedCut;
+    long[] sameType = Array.Empty<long>();
+    string cutName = "";
+    bool replacingSource;
+    readonly HashSet<long> repairedCuts = new();
     bool openingOwnedCopy, exportingOwnedCopy;
     string ownedCopyPath = "", failureAbortReason = "";
     ExternalEvent? requestEvent;
@@ -224,6 +229,8 @@ internal sealed class WorkerImplementation : IExternalApplication
         bool reuse = !request.TryGetProperty("options", out var cacheOptions) || !cacheOptions.TryGetProperty("reuse_prepared_model", out var reusePrepared) || reusePrepared.ValueKind != JsonValueKind.False;
         bool keep = !request.TryGetProperty("options", out var keepOptions) || !keepOptions.TryGetProperty("keep_temporary_data", out var keepData) || keepData.ValueKind != JsonValueKind.False;
         bool overwrite = request.TryGetProperty("options", out var overwriteOptions) && overwriteOptions.TryGetProperty("overwrite_source", out var overwriteSource) && overwriteSource.ValueKind == JsonValueKind.True;
+        repairedCuts.Clear();
+        replacingSource = overwrite;
         if (links) preparedDependenciesVerified = false;
         bool cacheAllowed = !links && reuse;
         PreparedModelCache.Entry? cached = null;
@@ -414,7 +421,24 @@ internal sealed class WorkerImplementation : IExternalApplication
                 warnings.Add("Подготовленный кэш недоступен: более 256 внешних зависимостей.");
             }
         }
-        if ((keep || overwrite) && cached == null) {
+        if (repairedCuts.Count > 0) {
+            preparedFallbackFile = "";
+            preparedDependenciesVerified = false;
+            foreach (var id in repairedCuts) {
+                var item = document.GetElement(new ElementId(id));
+                Log("After cut repair: " + id + " " + item?.GetType().Name + " " + item?.Name);
+                if (id != removedCut && item == null) throw new InvalidOperationException("После восстановления выреза отсутствует элемент " + id);
+            }
+            var missing = sameType.Where(id => document.GetElement(new ElementId(id)) == null).ToArray();
+            if (missing.Length != 0 || document.GetElement(new ElementId(removedCut)) != null)
+                throw new InvalidOperationException("Не удалось подтвердить сохранность экземпляров после восстановления выреза. Оригинал не изменён.");
+            string report = "Восстановление выреза: из рабочей копии исключён экземпляр группы " +
+                cutName + " (ID " + removedCut + "). Сохранено экземпляров типа: " + sameType.Length +
+                ". Проверьте вырез. Оригинал не изменён.";
+            CaptureWarning("cut_recovery", BuiltInFailures.CutFailures.InstanceNotCuttingAnything.Guid.ToString(),
+                report, "Warning", repairedCuts.Select(id => id.ToString()).ToArray(), "verified_copy_only");
+        }
+        if (repairedCuts.Count == 0 && (keep || overwrite) && cached == null) {
             try {
                 if (keep || overwrite) {
                     Status("caching_model", "Сохранение подготовленной модели для повторных загрузок", 0.12);
@@ -593,6 +617,17 @@ internal sealed class WorkerImplementation : IExternalApplication
                 WriteWarningReport();
                 return;
             }
+            var blocking = failures.Where(f => WarningPolicy.IsError(f.GetSeverity().ToString())).ToArray();
+            if (blocking.Length == 1 && failureAbortReason.Length == 0 &&
+                WarningPolicy.AllowCutRecovery(openingOwnedCopy, replacingSource, usedPreparedCache,
+                    accessor.IsTransactionBeingCommitted(), repairedCuts.Count > 0, blocking.Length,
+                    blocking[0].GetSeverity().ToString(), blocking[0].GetFailureDefinitionId().Guid,
+                    BuiltInFailures.CutFailures.InstanceNotCuttingAnything.Guid) &&
+                RecoverCut(accessor, blocking[0], failedDocument)) {
+                WriteWarningReport();
+                e.SetProcessingResult(FailureProcessingResult.ProceedWithCommit);
+                return;
+            }
             bool errors = false, deleted = false;
             var errorDescriptions = new List<string>();
             foreach (var failure in failures) {
@@ -606,7 +641,7 @@ internal sealed class WorkerImplementation : IExternalApplication
                 if (warning) { accessor.DeleteWarning(failure); deleted = true; }
             }
             if (errors) {
-                failureAbortReason = "Ошибка модели Revit: " + errorDescriptions[0] + " Операция остановлена; элементы не исправлялись и не удалялись. Подробности: warnings.json";
+                failureAbortReason = "Ошибка модели Revit: " + errorDescriptions[0] + " Операция остановлена. Исходный RVT не изменён. Подробности: warnings.json";
                 if (WarningPolicy.RequestRollback(accessor.IsActive(), accessor.IsTransactionBeingCommitted(), errors)) {
                     var handling = accessor.GetFailureHandlingOptions();
                     handling.SetClearAfterRollback(true);
@@ -626,11 +661,47 @@ internal sealed class WorkerImplementation : IExternalApplication
             try { Status("requires_action", failureAbortReason, 0); WriteWarningReport(); } catch { }
         }
     }
+    bool RecoverCut(FailuresAccessor accessor, FailureMessageAccessor cut, Document doc)
+    {
+        const FailureResolutionType kind = FailureResolutionType.DeleteElements;
+        if (!cut.HasResolutionOfType(kind) || !accessor.IsFailureResolutionPermitted(cut, kind)
+            || accessor.GetAttemptedResolutionTypes(cut).Count != 0) return false;
+        var ids = cut.GetFailingElementIds().ToArray();
+        var involved = ids.Select(id => doc.GetElement(id)).ToArray();
+        var instances = involved.OfType<FamilyInstance>().ToArray();
+        if (ids.Length != 3 || instances.Length != 1 || involved.OfType<Wall>().Count() != 1 || involved.OfType<GroupType>().Count() != 1 ||
+            involved.Any(el => !(el is Wall || el is GroupType || el is FamilyInstance))) return false;
+        var instance = instances[0];
+        var symbol = instance.Symbol;
+        if (instance.Category?.Id.Value != (long)BuiltInCategory.OST_GenericModel) return false;
+        var name = symbol.FamilyName + " / " + instance.Name;
+        var target = instance.Id.Value;
+        var same = new FilteredElementCollector(doc).WherePasses(new FamilyInstanceFilter(doc, symbol.Id))
+            .ToElementIds().Select(id => id.Value).ToArray();
+        // An active insert can change the facade. Only accept the excluded group
+        // member case, and check every other instance again after opening all worksets.
+        if (instance.GroupId == ElementId.InvalidElementId || same.Length == 0 || same.Contains(target)) return false;
+        var description = cut.GetDescriptionText();
+        var guid = cut.GetFailureDefinitionId().Guid.ToString();
+        Log("Cut recovery: " + name + " " + target + " group " + instance.GroupId.Value + " active count " + same.Length);
+        cut.SetCurrentResolutionType(kind);
+        accessor.ResolveFailure(cut);
+        repairedCuts.UnionWith(ids.Select(id => id.Value));
+        removedCut = target;
+        sameType = same;
+        cutName = name;
+        CaptureWarning("failures_processing", guid, description, "Error",
+            ids.Select(id => id.Value.ToString()).ToArray(), "requested_" + kind + "_" + target);
+        return true;
+    }
+
     void CaptureWarning(string origin, string id, string description, string severity, string[] elementIds, string disposition)
     {
         warningRecords.Add(new { origin, id, description, severity, element_ids = elementIds, disposition, request_id = Protocol.String(active, "request_id") });
         string message = "Revit " + severity + " [" + id + "]: " + description;
-        if (!warnings.Contains(message)) warnings.Add(message);
+        if (origin == "cut_recovery") warnings.Insert(0, description);
+        else if (!disposition.StartsWith("requested_", StringComparison.Ordinal) && !warnings.Contains(message))
+            warnings.Add(message);
         Log(message + " (" + disposition + ")");
     }
     void WriteWarningReport()

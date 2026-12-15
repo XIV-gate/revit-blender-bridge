@@ -289,6 +289,19 @@ static class ProtocolTests
             Check(!WarningPolicy.RequestRollback(false, true, true), "inactive accessor cannot rollback");
             Check(!WarningPolicy.RequestRollback(true, false, true), "already rolling back cannot request new rollback");
             Check(!WarningPolicy.RequestRollback(true, true, false), "warnings do not request rollback");
+            var cutId = Guid.NewGuid();
+            bool CanRepair(bool opening = true, bool overwrite = false, bool cached = false, bool commit = true,
+                bool attempted = false, int count = 1, string severity = "Error", Guid? id = null) =>
+                WarningPolicy.AllowCutRecovery(opening, overwrite, cached, commit, attempted, count, severity, id ?? cutId, cutId);
+            Check(CanRepair(), "single cut failure during copy opening");
+            Check(!CanRepair(opening: false), "no export repair");
+            Check(!CanRepair(overwrite: true), "no source replacement");
+            Check(!CanRepair(cached: true), "no cached copy repair");
+            Check(!CanRepair(commit: false), "no repair during rollback");
+            Check(!CanRepair(attempted: true), "no repair loop");
+            Check(!CanRepair(count: 2), "no mixed failures");
+            Check(!CanRepair(severity: "DocumentCorruption"), "never resolve corruption");
+            Check(!CanRepair(id: Guid.NewGuid()), "no unrelated failures");
             var wake = new RequestWakeGate();
             Check(!wake.Pending, "quiet dispatcher has no work");
             wake.Signal(); long oldVersion = wake.Version; wake.Signal();

@@ -12,6 +12,12 @@ Separately relinked 20 appearance references on a disposable upgraded model, sav
 
 To exercise another disposable source, run tools/run_blender_test.py with --workspace, --blender and --script tools/test_full_package_import.py. Set RBB_TEST_RVT inside the isolated workspace, RBB_PACKAGE_NAME and RBB_REVIT_EXE to absolute paths, and RBB_SHARED_LOCALAPPDATA to the root containing the registered loader. This opt-in test stages the versioned worker and writes a JSON report. Reopen and inspect materials separately.
 
+### Group cut regression, 2026-12-15
+
+A workshared 2023 model previously rolled back on InstanceNotCuttingAnything. Revit 2027.2 offered only deletion of the offending instance. The worker verified the original wall and group type after reopening. The source SHA-256 stayed unchanged. An exploratory family-mode run produced 50 objects in 472 s. The guarded instance-mode run on Blender 5.3.1 reached DONE in 528 s with 32,126 selected entries, 16,590 objects and 1,866 meshes. No prepared copy was published. A follow-up test used a bare type ID against a composite UI key and failed after DONE. A separate geometry-only reimport of the same USD checked catalog IDs against nonempty Blender meshes and found all 25 active grille instances. The excluded group member was outside that set. No claim of visual equivalence for the cut or linked files.
+
+All six variants compiled. Protocol assertions 305/301/301 and prepared assertions 44 per target passed. Python suite 270 tests with one skip. Final package install passed on Blender 4.2.14 and 5.3.1. The only archive changes after the instance test were the user guide and its manifest digest.
+
 ## 0.6.1 Stable — 2026-12-08
 
 - Published as stable/latest v0.6.1. Anonymous updater and actual GitHub ZIP download/digest validation pass in both Blender 5.3.0 and 4.2.14. Asset SHA256 matches the tested package.

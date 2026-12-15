@@ -30,6 +30,12 @@ public static class WarningPolicy
         enabled && authenticated && busy && openingOwnedCopy && !capturedError &&
         string.Equals(dialogId, "Dialog_Revit_DocWarnDialog", StringComparison.Ordinal);
 
+    // Called only for an authenticated document whose path matches the job copy.
+    public static bool AllowCutRecovery(bool opening, bool replacingSource, bool cached, bool committing,
+        bool alreadyAttempted, int blockingCount, string severity, Guid failureId, Guid cutId) =>
+        opening && !replacingSource && !cached && committing && !alreadyAttempted &&
+        blockingCount == 1 && severity == "Error" && cutId != Guid.Empty && failureId == cutId;
+
     public static bool DeleteWarning(string severity) => string.Equals(severity, "Warning", StringComparison.Ordinal);
     public static bool IsError(string severity) => severity == "Error" || severity == "DocumentCorruption";
     public static bool RequestRollback(bool accessorActive, bool committing, bool hasErrors) => accessorActive && committing && hasErrors;

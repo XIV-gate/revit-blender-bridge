@@ -6,6 +6,8 @@ The UI never requests source replacement. Read the saved file with sharing, veri
 
 The intermediate USD belongs to one conversion. After a successful import and worker shutdown, compact fresh non-reusable exports only when packed and free of external references. Retain the prepared model, catalog, diagnostics, reusable data and unrelated files. Appearance memoization is scoped to a single view export.
 
+A single InstanceNotCuttingAnything error may use one permitted DeleteElements resolution during authenticated opening of a fresh, verified disposable input. Only a group type, a wall and one grouped generic model absent from its symbol collector qualify. Never supply the entire failure ID list as deletion targets. Verify the wall, group type, removed ID and peer IDs after reopening. Do not publish this copy or reuse its geometry. Store the request and outcome in warnings.json and surface the exclusion in Blender. All other blocking errors retain the rollback path.
+
 Each session has an absolute job directory, session_id UUID, and random token. The Blender launcher sets XIVGATE_RBB_JOB_ROOT and XIVGATE_RBB_SESSION_TOKEN in the owned Revit child's environment. The worker is inert without them. Document, transaction and geometry API calls never occur on file-watcher/timer threads; their only Autodesk operation is the documented cross-thread `ExternalEvent.Raise` signal.
 
 JSON files are UTF-8; readers accept a BOM. Writers write a same-directory temporary file and atomically replace the destination. Never consume a partially written request or accept another session's result. request_id values are unique. Worker startup ignores request files from a previous session.
