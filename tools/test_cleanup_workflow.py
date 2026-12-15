@@ -50,6 +50,20 @@ with patch.object(runtime, 'WorkerProcess', TestWorker), patch.object(runtime, '
     runtime.begin_export(scene, force_refresh=True); wait()
     assert runtime.STATE.worker is None
     assert not (Path(props.job_directory) / 'input').exists()
+    # Reopening the catalog followed by a local selection must close that scan.
+    runtime.begin_scan(scene); wait()
+    local_job = Path(props.job_directory)
+    runtime.begin_export(scene); wait()
+    assert runtime.STATE.worker is None and not (local_job / 'input').exists()
+    # Content changes invalidate old scene settings even at identical size and date.
+    timestamp = source.stat().st_mtime_ns
+    source.write_bytes(b'X' + source.read_bytes()[1:])
+    os.utime(source, ns=(timestamp, timestamp))
+    previous_hash = props.catalog_source_sha256
+    props.overwrite_source = True
+    runtime.begin_export(scene); wait()
+    assert props.catalog_source_sha256 != previous_hash and props.status == 'DONE'
+    assert source.read_bytes().startswith(b'X')
     # A non-verifiable/>256 dependency catalog must import without auto-scan loops.
     props.keep_temporary_data = False
     with patch.object(runtime, 'read_json', side_effect=catalog_with_unverified):

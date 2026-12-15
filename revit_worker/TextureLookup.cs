@@ -52,7 +52,7 @@ internal sealed class TextureLookup
 
         string windowsPath = source.Replace(Separator, '\\');
         int marker = windowsPath.IndexOf(Marker, PathComparison);
-        string? librarySuffix = marker >= 0 ? Normalize(windowsPath.Substring(marker + Marker.Length)) : !absolute ? source : null;
+        string? librarySuffix = marker >= 0 ? Normalize(windowsPath.Substring(marker + Marker.Length)).TrimStart(Separator) : !absolute ? source : null;
         if (!string.IsNullOrEmpty(librarySuffix)) {
             var exactLibraries = libraryRoots.Select(root => FileUnder(root, librarySuffix!))
                 .OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToArray();

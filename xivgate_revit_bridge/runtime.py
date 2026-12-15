@@ -104,6 +104,7 @@ class Runtime:
     def __init__(self):
         self.scene_uid = None
         self.session = None
+        self.worker_scene_uid = None
         self.worker = None
         self.request_id = None
         self.action = None
@@ -182,7 +183,6 @@ class Runtime:
         self.cleanup_root = None
         self.cleanup_request = None
         self.worker_scene_uid = None
-        self.conversion_session_id = None
 
 
 STATE = Runtime()
@@ -401,6 +401,7 @@ def begin_scan(scene, *, auto_import=False):
         STATE.worker = WorkerProcess()
     options = preparation_options(props)
     if auto_import and STATE.force_refresh:
+        STATE.force_scan_done = True
         options['reuse_prepared_model'] = False
     request = STATE.session.request('scan', source_rvt=str(source), options={'load_links': props.load_links, **options})
     STATE.request_id = request['request_id']
@@ -427,6 +428,7 @@ def _load_catalog(path):
     catalog = annotate_catalog(catalog)
     props = STATE.props
     provenance = catalog.get('source', {})
+    STATE.scan_preserves_input = provenance.get('preserve_prepared_input') != ''
     props.catalog_source_sha256 = provenance.get('sha256') or STATE.scanned_source_hash
     props.catalog_preparation_options = preparation_key(props)
     props.catalog_revision = provenance.get('prepared_sha256') or provenance.get('sha256') or STATE.scanned_source_hash
@@ -470,7 +472,8 @@ def _load_catalog(path):
     props.catalog_source = STATE.session.source_path
     _warnings(catalog.get('warnings', []))
     sync_groups(props)
-    _message('READY', f'Модель прочитана: {len(props.elements)} элементов. Отметьте нужное.', progress=1)
+    origin = 'Проверенная копия' if provenance.get('used_prepared_cache') else 'Исходный RVT'
+    _message('READY', f'{origin} · {len(props.elements)} элементов. Отметьте нужное.', progress=1)
     if STATE.auto_import:
         STATE.auto_import = False
         begin_export(STATE.scene, force_refresh=STATE.force_refresh, _dependency_retry=True)
@@ -486,7 +489,10 @@ def begin_export(scene, *, force_refresh=False, _dependency_retry=False):
     if source != Path(props.catalog_source):
         raise ValueError('Файл RVT изменён в панели; сначала получите новый список')
     STATE.force_refresh = force_refresh
-    source_hash = source_sha256(source)
+    try:
+        source_hash = source_sha256(source)
+    except PermissionError as error:
+        raise RuntimeError('Нет доступа к RVT. Завершите сохранение и проверьте доступ на чтение.') from error
     if props.catalog_source_sha256 != source_hash or props.catalog_preparation_options != preparation_key(props):
         if _dependency_retry:
             raise RuntimeError('RVT изменяется во время чтения. Завершите сохранение и повторите импорт.')
@@ -545,6 +551,7 @@ def begin_export(scene, *, force_refresh=False, _dependency_retry=False):
             props.result_collection = result['collection']
             props.result_placements, props.result_prototypes = result['placements'], result['prototypes']
             _message('DONE', f"Выбор применён без Revit: {result['placements']} размещений; скрыто {result['removed']}, восстановлено {result.get('restored', 0)}.", progress=1)
+            _close_after_import(props, props.message)
             return
         roots = [root for root in scene.collection.children_recursive if root.get(OWNER) == props.import_id and root.get(ROOT_FLAG)]
         if len(roots) == 1:
@@ -615,9 +622,6 @@ def begin_export(scene, *, force_refresh=False, _dependency_retry=False):
 
 def _start_conversion(manifest):
     manifest = _within_job(manifest)
-    STATE.conversion_session_id = (STATE.session.session_id if STATE.session is not None
-        and manifest.is_relative_to(STATE.session.directory)
-        and getattr(STATE, 'worker_scene_uid', None) == STATE.scene.session_uid else None)
     STATE.conversion_manifest = manifest
     STATE.conversion_remote_report = None
     target = manifest.with_name('scene.usdc')
@@ -729,25 +733,29 @@ def _apply_import():
              if STATE.pending_options.get('import_mode')=='FAMILY' else
              f"Импортировано: {result['placements']} объектов, {result['prototypes']} сеток.")
     _message('DONE', summary, progress=1)
-    if (STATE.session is not None and getattr(STATE, 'conversion_session_id', None) == STATE.session.session_id):
+    _close_after_import(props, summary)
+
+
+def _close_after_import(props, summary):
+    # A fresh scan may be followed by local selection or a previous export.
+    # Close only this scene's scan of the same model, even on a cache hit.
+    if (STATE.session is not None and STATE.worker_scene_uid == STATE.scene.session_uid
+            and STATE.session.source_path == props.catalog_source
+            and STATE.scanned_source_hash == props.catalog_source_sha256):
         from .core.jobs import atomic_write_json, job_identity
         from .core.cache_management import IMPORTED_MARKER
-        from .workflow import cache_root, prepare_automatic_cleanup
         try:
             atomic_write_json(STATE.session.directory / IMPORTED_MARKER, job_identity(STATE.session.session_id))
             if STATE.worker is not None and STATE.worker.poll() is None:
                 protected_input = []
-                native_source = (read_json(STATE.conversion_manifest) or {}).get('source')
-                fallback = native_source.get('preserve_prepared_input') if isinstance(native_source, dict) else None
-                if not isinstance(fallback, str) or fallback != '':
+                if getattr(STATE, 'scan_preserves_input', True):
                     # A failed publication must never discard the sole upgraded model.
                     # Protect the whole owned input tree on malformed/unavailable metadata.
                     protected_input.append(STATE.session.directory / 'input')
                     _warnings(raw_values(props.warnings) + ['Готовая рабочая копия RVT оставлена в input: публикация повторного кэша не подтверждена.'])
                 request = STATE.session.request('shutdown')
                 STATE.cleanup_protected_input = protected_input
-                STATE.cleanup_root, STATE.cleanup_summary = cache_root(props), summary
-                STATE.cleanup_keep = True
+                STATE.cleanup_root, STATE.cleanup_summary = STATE.session.directory.parent, summary
                 STATE.cleanup_request = (STATE.session.session_id, request['request_id'])
                 STATE.request_id = request['request_id']
                 STATE.action, STATE.started = 'shutdown', time.monotonic()
@@ -788,19 +796,14 @@ def tick():
                 cleanup_root = STATE.cleanup_root if auto_cleanup else None
                 cleanup_summary = STATE.cleanup_summary
                 cleanup_job = STATE.session.directory
-                cleanup_keep = getattr(STATE, 'cleanup_keep', False)
                 protected_input = getattr(STATE, 'cleanup_protected_input', [])
                 STATE.action = None
                 STATE.stop()
                 if cleanup_root is not None:
-                    from .workflow import finish_automatic_cleanup
                     from .core.cache_management import compact_finished_job
                     result = compact_finished_job(cleanup_job, protected_paths=protected_input + [Path(os.path.abspath(value)) for value in bpy.utils.blend_paths(absolute=True, packed=False, local=False)])
                     if not result.get('eligible'):
                         result['errors'].append('Не подтверждены маркеры завершённого импорта; временные файлы оставлены.')
-                    if not cleanup_keep and result.get('eligible') and not result['errors']:
-                        full = finish_automatic_cleanup(STATE.scene, cleanup_root)
-                        result['errors'].extend(full['errors'])
                     if result['errors']:
                         _warnings(raw_values(STATE.props.warnings) + ['Очистка: ' + error for error in result['errors']])
                     _message('DONE', cleanup_summary, progress=1)

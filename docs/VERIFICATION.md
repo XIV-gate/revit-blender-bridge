@@ -1,5 +1,9 @@
 # Verification history
 
+## 0.7.0 local validation
+
+Revit 2027.2, Blender 5.3.1. A previously upgraded 59,924-element model was scanned with a writer handle sharing reads. Exported 16 selected elements. Catalog timings were 58 s initially and 22 s on reuse. The texture retest found 11 maps including wood and concrete base colors in Blender. Replacing the disposable source with another RVT at the same path produced a 49-element catalog and one prepared model matching the new source digest. Source hashes were unchanged. This measures a catalog and a subset, not a full export or a legacy format upgrade.
+
 ## 0.6.1 Stable — 2026-12-08
 
 - Published as stable/latest v0.6.1. Anonymous updater and actual GitHub ZIP download/digest validation pass in both Blender 5.3.0 and 4.2.14. Asset SHA256 matches the tested package.

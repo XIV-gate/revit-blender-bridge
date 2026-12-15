@@ -358,22 +358,34 @@ internal sealed class GeometryExporter : IPhotoRenderContext
             try {
                 string? copied = CopyTexture(path);
                 if (copied != null) textures[property.Key] = copied;
-            } catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is ArgumentException) {
+            } catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is ArgumentException || e is NotSupportedException) {
                 unresolvedTextures = true;
                 warnings.Add("Не удалось разрешить текстуру " + path + ": " + e.Message);
             }
         }
-        string? baseTexture = textures.FirstOrDefault(p => p.Key.Contains("diffuse", StringComparison.OrdinalIgnoreCase) || p.Key.Contains("albedo", StringComparison.OrdinalIgnoreCase) || p.Key.Contains("concrete_color", StringComparison.OrdinalIgnoreCase)).Value;
-        if (baseTexture == null && textures.Count == 1 && !new[] { "bump", "normal", "roughness", "cutout", "opacity" }.Any(k => textures.First().Key.Contains(k, StringComparison.OrdinalIgnoreCase))) baseTexture = textures.First().Value;
+        string? baseTexture = textures.FirstOrDefault(p => p.Key.Contains("diffuse", StringComparison.OrdinalIgnoreCase) || p.Key.Contains("albedo", StringComparison.OrdinalIgnoreCase) || p.Key.Contains("concrete_color", StringComparison.OrdinalIgnoreCase) || p.Key.StartsWith("hardwood_color/", StringComparison.OrdinalIgnoreCase)).Value;
+        if (baseTexture == null && textures.Count == 1 && !textures.First().Key.Contains("pattern", StringComparison.OrdinalIgnoreCase) && !textures.First().Key.EndsWith("_def_map", StringComparison.OrdinalIgnoreCase) && !new[] { "bump", "normal", "roughness", "cutout", "opacity" }.Any(k => textures.First().Key.Contains(k, StringComparison.OrdinalIgnoreCase))) baseTexture = textures.First().Value;
         materials[material] = new { id = material, source_material_id = sourceMaterial.ToString(), name = m?.Name ?? "Default", color = rgb,
             transparency = node.Transparency, smoothness = node.Smoothness, properties = props, textures, base_texture = baseTexture, uv_sensitive = uvSensitive,
             signature_sha256 = Compat.Hex(Compat.Sha256(System.Text.Encoding.UTF8.GetBytes(signature))).ToLowerInvariant() };
     }
+    static IEnumerable<string> MaterialRoots(string root)
+    {
+        yield return Path.Combine(root, "Textures");
+        string[] versions;
+        try { versions = Directory.GetDirectories(root); }
+        catch (Exception e) when (e is IOException || e is UnauthorizedAccessException) { yield break; }
+        foreach (string version in versions)
+            if (int.TryParse(Path.GetFileName(version), out _))
+                yield return Path.Combine(version, "assetlibrary_base.fbm");
+    }
+
     TextureLookup CreateTextureLookup()
     {
         var libraryRoots = new[] { Environment.SpecialFolder.CommonProgramFiles, Environment.SpecialFolder.CommonProgramFilesX86 }
             .Select(folder => Environment.GetFolderPath(folder)).Where(path => path.Length > 0)
-            .Select(path => Path.Combine(path, "Autodesk Shared", "Materials", "Textures"));
+            .Select(path => Path.Combine(path, "Autodesk Shared", "Materials"))
+            .SelectMany(MaterialRoots);
         string roaming = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
         string[] additionalRoots = Array.Empty<string>();
         if (roaming.Length > 0) {

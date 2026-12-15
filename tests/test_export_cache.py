@@ -241,5 +241,30 @@ class ExportCacheTests(unittest.TestCase):
             self.assertIsNone(export_cache.lookup_export(self.index, self.signature))
 
 
+class TextureStateTests(unittest.TestCase):
+    def test_delta_keeps_original_dependencies_and_detects_replacement(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            manifest = root / 'manifest.json'
+            state = None
+            for name in ('wood.png', 'stone.png'):
+                bitmap = root / name
+                bitmap.write_bytes(b'old')
+                item = dict(path=str(bitmap), size=3, sha256=hashlib.sha256(b'old').hexdigest())
+                manifest.write_text(json.dumps(dict(cache_reusable=True, cache_dependencies=[item])))
+                state = export_cache.capture_texture_state(manifest, state)
+                self.assertTrue(export_cache.texture_state_current(state))
+            wood = root / 'wood.png'
+            before = wood.stat()
+            wood.write_bytes(b'new')
+            os.utime(wood, ns=(before.st_atime_ns, before.st_mtime_ns))
+            self.assertFalse(export_cache.texture_state_current(state))
+            wood.unlink()
+            self.assertFalse(export_cache.texture_state_current(state))
+            manifest.write_text('{"cache_reusable": false, "cache_dependencies": []}')
+            self.assertEqual(export_cache.capture_texture_state(manifest, state), '')
+            self.assertFalse(export_cache.texture_state_current(''))
+
+
 if __name__ == '__main__':
     unittest.main()

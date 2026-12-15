@@ -53,6 +53,7 @@ static class ProtocolTests
         Check(TextureProperty.IsBitmap("diffuse/0/image", "missing.png"), "image file references remain textures without bitmap key");
         Check(TextureProperty.IsBitmap("thumbnail_diffuse", "actual.png"), "only exact thumbnail segments are excluded");
         Check(TextureProperty.IsBitmap("bitmap", "missing.texture"), "bitmap semantic keys retain unsupported or missing file references");
+        Check(!TextureProperty.IsBitmap("surface/0/unifiedbitmap_MapChannel", "UVChannel_1"), "UV channel is not a bitmap");
         Check(!TextureProperty.IsBitmap("bitmap", "  "), "empty bitmap references are not textures");
     }
     static void TextureProjectLookupRegression(string root, string model)
@@ -354,6 +355,7 @@ static class ProtocolTests
                 string oldConcrete = Path.Combine(textureRoot, "missing", "Autodesk Shared", "Materials", "Textures", "3", "Mats", concrete);
                 string oldGravel = Path.Combine(textureRoot, "missing", "Autodesk Shared", "Materials", "Textures", "1", "Mats", gravel);
                 var lookup = new TextureLookup(modelFolder, new[] { native, x86 }, Array.Empty<string>());
+                Check(lookup.Resolve(oldConcrete.Replace(@"Textures\", @"Textures\\"), out _) == concrete3, "mixed repeated separator after library root");
                 Check(lookup.Resolve(oldConcrete, out var match) == concrete3 && match == TextureLookup.Match.Relocated, "relocate x86 Concrete by exact version 3 suffix");
                 Check(lookup.Resolve(oldGravel.Replace('\\', '/'), out match) == gravel1 && match == TextureLookup.Match.Relocated, "relocate Gravel with mixed slash style");
                 Check(lookup.Resolve(oldConcrete.Replace("Autodesk Shared", "AUTODESK SHARED"), out _) == concrete3, "library marker is case insensitive");
