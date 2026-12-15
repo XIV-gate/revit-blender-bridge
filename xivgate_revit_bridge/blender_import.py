@@ -486,8 +486,10 @@ def import_result(usd_path, *, import_id=None, preserve_instances=True, pack_ima
                 if height_attribute and height_attribute.Get():
                     from .blender_materials import attach_height_map
                     asset = height_attribute.Get()
+                    scale_attribute = prim.GetAttribute('revit:height_uv_scale')
                     descriptor = {'path': asset.path, 'amount': prim.GetAttribute('revit:height_amount').Get(),
-                                  'invert': prim.GetAttribute('revit:height_invert').Get()}
+                                  'invert': prim.GetAttribute('revit:height_invert').Get(),
+                                  'uv_scale': scale_attribute.Get() if scale_attribute else None}
                     height_result = attach_height_map(material, descriptor, source.parent)
                     if height_result['reason']:
                         material['revit:height_skip_reason'] = height_result['reason']

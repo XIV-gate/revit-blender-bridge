@@ -95,7 +95,8 @@ def export_signature(source_path, selection_ids, detail_level, worker_key, worke
             raise CacheError('Не указана версия Revit worker')
         if type(curve_detail) is not int or not 1 <= curve_detail <= 15:
             raise CacheError('Детализация кривых должна быть целым числом от 1 до 15')
-        identity = {'curve_detail': curve_detail, 'schema': 1, 'source_path': os.path.normcase(os.path.abspath(source_path)),
+        # Older cached manifests lack the units of bitmap sizes.
+        identity = {'curve_detail': curve_detail, 'schema': 2, 'source_path': os.path.normcase(os.path.abspath(source_path)),
                     'source_sha256': _fingerprint(Path(source_path))['sha256'],
                     'selection_ids': sorted({str(value) for value in selection_ids}),
                     'detail_level': detail_level, 'worker_key': worker_key, 'worker_version': worker_version}

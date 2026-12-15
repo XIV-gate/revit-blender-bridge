@@ -47,7 +47,15 @@ def attach_height_map(material, descriptor, export_root):
     bump.invert = descriptor.get('invert') is True
     # Distance remains Blender's default: Revit's relative amount does not
     # establish a physical displacement distance in metres.
-    links.new(uv.outputs['UV'], texture.inputs['Vector'])
+    coordinates = uv.outputs['UV']
+    if descriptor.get('uv_scale') is not None:
+        scale = nodes.new('ShaderNodeMapping')
+        scale.name = 'Revit Height Scale'
+        scale.vector_type = 'POINT'
+        scale.inputs['Scale'].default_value = (*descriptor['uv_scale'], 1.0)
+        links.new(coordinates, scale.inputs['Vector'])
+        coordinates = scale.outputs['Vector']
+    links.new(coordinates, texture.inputs['Vector'])
     links.new(texture.outputs['Color'], bump.inputs['Height'])
     links.new(bump.outputs['Normal'], shaders[0].inputs['Normal'])
     material['revit:height_source_amount'] = float(amount)

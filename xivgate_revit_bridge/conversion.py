@@ -4,7 +4,7 @@ import hashlib
 from pathlib import Path
 
 from .geometry_cache import matrix_rows, safe_asset_path, validate_prototype
-from .core.texture_roles import height_map_descriptor
+from .core.texture_roles import bitmap_uv_scale, height_map_descriptor
 
 
 def srgb(value):
@@ -180,6 +180,8 @@ def build_usd(manifest_path, target_path, *, include_materials=True, include_tex
                     usd_material.GetPrim().CreateAttribute('revit:height_texture', Sdf.ValueTypeNames.Asset, custom=True).Set(Sdf.AssetPath(height['path']))
                     usd_material.GetPrim().CreateAttribute('revit:height_amount', Sdf.ValueTypeNames.Double, custom=True).Set(height['amount'])
                     usd_material.GetPrim().CreateAttribute('revit:height_invert', Sdf.ValueTypeNames.Bool, custom=True).Set(height['invert'])
+                    if height['uv_scale'] is not None:
+                        usd_material.GetPrim().CreateAttribute('revit:height_uv_scale', Sdf.ValueTypeNames.Float2, custom=True).Set(Gf.Vec2f(*height['uv_scale']))
                     if type(height.get('rgb_amount')) in (int, float):
                         usd_material.GetPrim().CreateAttribute('revit:height_rgb_amount', Sdf.ValueTypeNames.Double, custom=True).Set(height['rgb_amount'])
                 else:
@@ -208,7 +210,14 @@ def build_usd(manifest_path, target_path, *, include_materials=True, include_tex
                     texture.CreateInput('sourceColorSpace', Sdf.ValueTypeNames.Token).Set('sRGB')
                     texture.CreateInput('wrapS', Sdf.ValueTypeNames.Token).Set('repeat')
                     texture.CreateInput('wrapT', Sdf.ValueTypeNames.Token).Set('repeat')
-                    texture.CreateInput('st', Sdf.ValueTypeNames.Float2).ConnectToSource(reader.ConnectableAPI(), 'result')
+                    uv_source = reader
+                    scale = bitmap_uv_scale(material, material.get('base_texture_property'))
+                    if scale is not None:
+                        uv_source = UsdShade.Shader.Define(stage, str(usd_material.GetPath()) + '/BaseColorScale')
+                        uv_source.CreateIdAttr('UsdTransform2d')
+                        uv_source.CreateInput('in', Sdf.ValueTypeNames.Float2).ConnectToSource(reader.ConnectableAPI(), 'result')
+                        uv_source.CreateInput('scale', Sdf.ValueTypeNames.Float2).Set(Gf.Vec2f(*scale))
+                    texture.CreateInput('st', Sdf.ValueTypeNames.Float2).ConnectToSource(uv_source.ConnectableAPI(), 'result')
                     shader.GetInput('diffuseColor').ConnectToSource(texture.ConnectableAPI(), 'rgb')
                 else:
                     missing.append(texture_name)

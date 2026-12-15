@@ -1,5 +1,37 @@
 import unittest
+from xivgate_revit_bridge.core import texture_roles
 from xivgate_revit_bridge.core.texture_roles import height_map_descriptor
+
+
+class BitmapScaleTests(unittest.TestCase):
+    def test_each_bitmap_uses_its_own_physical_dimensions(self):
+        color = 'generic_diffuse/0/'
+        height = 'generic_bump_map/0/'
+        material = {
+            'properties': {'generic_bump_amount': 1},
+            'textures': {color + 'unifiedbitmap_Bitmap': 'textures/brick.jpg',
+                         height + 'unifiedbitmap_Bitmap': 'textures/brick.jpg'},
+            'bitmap_sizes_ft': {color + 'texture_RealWorldScaleX': 42.52 / 12,
+                                color + 'texture_RealWorldScaleY': 47.24 / 12,
+                                height + 'texture_RealWorldScaleX': 2,
+                                height + 'texture_RealWorldScaleY': 4},
+        }
+        scale = texture_roles.bitmap_uv_scale(material, color + 'unifiedbitmap_Bitmap')
+        self.assertAlmostEqual(scale[0] / 0.3048, 1 / (42.52 * 0.0254))
+        self.assertAlmostEqual(scale[1] / 0.3048, 1 / (47.24 * 0.0254))
+        self.assertEqual(height_map_descriptor(material)['uv_scale'], (0.5, 0.25))
+
+    def test_unknown_units_missing_or_invalid_dimensions_keep_original_uv(self):
+        key = 'generic_diffuse/0/unifiedbitmap_Bitmap'
+        prefix = key.rsplit('/', 1)[0] + '/texture_RealWorldScale'
+        material = {'properties': {prefix + 'X': 42.52, prefix + 'Y': 47.24}}
+        self.assertIsNone(texture_roles.bitmap_uv_scale(material, key))
+        for value in (None, 0, -1, float('inf'), float('nan'), True, '2', 1e-40):
+            with self.subTest(value=value):
+                material['bitmap_sizes_ft'] = {prefix + 'X': 2, prefix + 'Y': value}
+                self.assertIsNone(texture_roles.bitmap_uv_scale(material, key))
+        material['bitmap_sizes_ft'] = {prefix + 'X': 2, prefix + 'Y': 2}
+        self.assertIsNone(texture_roles.bitmap_uv_scale(material, 'generic_bump_map/0/unifiedbitmap_Bitmap'))
 
 
 class HeightTextureTests(unittest.TestCase):

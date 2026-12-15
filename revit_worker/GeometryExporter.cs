@@ -348,13 +348,14 @@ internal sealed class GeometryExporter : IPhotoRenderContext
         if (sourceMaterial > 0 && viewMaterials.TryGetValue(viewKey, out material)) return;
         var m = doc.GetElement(node.MaterialId) as Material;
         var props = new SortedDictionary<string, object>(StringComparer.Ordinal);
+        var bitmapSizesFeet = new SortedDictionary<string, double>(StringComparer.Ordinal);
         int assetWarningsBefore = warnings.Count;
-        try { var appearance = node.GetAppearance(); if (appearance != null) ReadAsset(appearance, "", props, 0); } catch (Exception e) { unresolvedTextures = true; warnings.Add("Материал " + sourceMaterial + ": " + e.Message); }
+        try { var appearance = node.GetAppearance(); if (appearance != null) ReadAsset(appearance, "", props, bitmapSizesFeet, 0); } catch (Exception e) { unresolvedTextures = true; warnings.Add("Материал " + sourceMaterial + ": " + e.Message); }
         double[] rgb = { color.Red / 255.0, color.Green / 255.0, color.Blue / 255.0 };
         // Count raw references BEFORE lookup/copy: a missing bitmap is still UV-sensitive.
         // Unreadable appearance metadata also cannot prove that a material is untextured.
         bool uvSensitive = warnings.Count > assetWarningsBefore || props.Any(property => property.Value is string path && TextureProperty.IsBitmap(property.Key, path));
-        string signature = JsonSerializer.Serialize(new { sourceMaterial, rgb, transparency = node.Transparency, smoothness = node.Smoothness, props, uv_sensitive = uvSensitive });
+        string signature = JsonSerializer.Serialize(new { sourceMaterial, rgb, transparency = node.Transparency, smoothness = node.Smoothness, props, bitmapSizesFeet, uv_sensitive = uvSensitive });
         if (materialSignatures.TryGetValue(signature, out material)) return;
         material = materials.Count; materialSignatures.Add(signature, material);
         if (m != null && sourceMaterial > 0 && m.AppearanceAssetId != ElementId.InvalidElementId
@@ -371,10 +372,11 @@ internal sealed class GeometryExporter : IPhotoRenderContext
                 warnings.Add("Не удалось разрешить текстуру " + path + ": " + e.Message);
             }
         }
-        string? baseTexture = textures.FirstOrDefault(p => p.Key.Contains("diffuse", StringComparison.OrdinalIgnoreCase) || p.Key.Contains("albedo", StringComparison.OrdinalIgnoreCase) || p.Key.Contains("concrete_color", StringComparison.OrdinalIgnoreCase) || p.Key.StartsWith("hardwood_color/", StringComparison.OrdinalIgnoreCase)).Value;
-        if (baseTexture == null && textures.Count == 1 && !textures.First().Key.Contains("pattern", StringComparison.OrdinalIgnoreCase) && !textures.First().Key.EndsWith("_def_map", StringComparison.OrdinalIgnoreCase) && !new[] { "bump", "normal", "roughness", "cutout", "opacity" }.Any(k => textures.First().Key.Contains(k, StringComparison.OrdinalIgnoreCase))) baseTexture = textures.First().Value;
+        var baseTexture = textures.FirstOrDefault(p => p.Key.Contains("diffuse", StringComparison.OrdinalIgnoreCase) || p.Key.Contains("albedo", StringComparison.OrdinalIgnoreCase) || p.Key.Contains("concrete_color", StringComparison.OrdinalIgnoreCase) || p.Key.StartsWith("hardwood_color/", StringComparison.OrdinalIgnoreCase));
+        if (baseTexture.Value == null && textures.Count == 1 && !textures.First().Key.Contains("pattern", StringComparison.OrdinalIgnoreCase) && !textures.First().Key.EndsWith("_def_map", StringComparison.OrdinalIgnoreCase) && !new[] { "bump", "normal", "roughness", "cutout", "opacity" }.Any(k => textures.First().Key.Contains(k, StringComparison.OrdinalIgnoreCase))) baseTexture = textures.First();
         materials[material] = new { id = material, source_material_id = sourceMaterial.ToString(), name = m?.Name ?? "Default", color = rgb,
-            transparency = node.Transparency, smoothness = node.Smoothness, properties = props, textures, base_texture = baseTexture, uv_sensitive = uvSensitive,
+            transparency = node.Transparency, smoothness = node.Smoothness, properties = props, textures, base_texture = baseTexture.Value,
+            base_texture_property = baseTexture.Key, bitmap_sizes_ft = bitmapSizesFeet, uv_sensitive = uvSensitive,
             signature_sha256 = Compat.Hex(Compat.Sha256(System.Text.Encoding.UTF8.GetBytes(signature))).ToLowerInvariant() };
     }
     static IEnumerable<string> MaterialRoots(string root)
@@ -442,7 +444,7 @@ internal sealed class GeometryExporter : IPhotoRenderContext
             string relative = "textures/" + name; textureCache[raw] = relative; return relative;
         } catch (Exception e) { unresolvedTextures = true; warnings.Add("Не удалось скопировать текстуру " + raw + ": " + e.Message); textureCache[raw] = null; return null; }
     }
-    void ReadAsset(Asset asset, string prefix, SortedDictionary<string, object> props, int depth)
+    void ReadAsset(Asset asset, string prefix, SortedDictionary<string, object> props, SortedDictionary<string, double> bitmapSizesFeet, int depth)
     {
         if (depth > 8) { unresolvedTextures = true; warnings.Add("Глубина описания материала ограничена: " + prefix); return; }
         for (int i = 0; i < asset.Size; i++) {
@@ -450,11 +452,18 @@ internal sealed class GeometryExporter : IPhotoRenderContext
             try {
                 if (p is AssetPropertyString s) props[key] = s.Value;
                 else if (p is AssetPropertyDouble d) props[key] = d.Value;
-                else if (p is AssetPropertyDistance distance) props[key] = distance.Value;
+                else if (p is AssetPropertyDistance distance) {
+                    props[key] = distance.Value;
+                    if (p.Name == UnifiedBitmap.TextureRealWorldScaleX || p.Name == UnifiedBitmap.TextureRealWorldScaleY) {
+                        // Asset distances carry their own units; mesh UV lengths use internal feet.
+                        double feet = UnitUtils.ConvertToInternalUnits(distance.Value, distance.GetUnitTypeId());
+                        if (Compat.Finite(feet) && feet > 0) bitmapSizesFeet[key] = feet;
+                    }
+                }
                 else if (p is AssetPropertyDoubleArray4d a) props[key] = a.GetValueAsDoubles().ToArray();
                 else if (p is AssetPropertyBoolean b) props[key] = b.Value;
                 else if (p is AssetPropertyInteger integer) props[key] = integer.Value;
-                for (int j = 0; j < p.NumberOfConnectedProperties; j++) if (p.GetConnectedProperty(j) is Asset child) ReadAsset(child, key + "/" + j + "/", props, depth + 1);
+                for (int j = 0; j < p.NumberOfConnectedProperties; j++) if (p.GetConnectedProperty(j) is Asset child) ReadAsset(child, key + "/" + j + "/", props, bitmapSizesFeet, depth + 1);
             } catch (Exception e) { unresolvedTextures = true; warnings.Add("Свойство материала " + key + ": " + e.Message); }
         }
     }

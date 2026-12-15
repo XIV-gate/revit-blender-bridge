@@ -2,6 +2,24 @@
 import math
 
 
+def bitmap_uv_scale(material, bitmap_key):
+    """Convert face UV lengths in Revit feet to bitmap periods per axis."""
+    if not isinstance(bitmap_key, str):
+        return None
+    prefix, separator, name = bitmap_key.rpartition('/')
+    if name.lower() != 'unifiedbitmap_bitmap':
+        return None
+    sizes = material.get('bitmap_sizes_ft', {})
+    if not isinstance(sizes, dict):
+        return None
+    width = sizes.get(prefix + separator + 'texture_RealWorldScaleX')
+    height = sizes.get(prefix + separator + 'texture_RealWorldScaleY')
+    # USD and Blender both store the mapping multipliers in float32.
+    if not all(type(size) in (int, float) and 1e-38 <= size <= 1e38 for size in (width, height)):
+        return None
+    return 1.0 / width, 1.0 / height
+
+
 def height_map_descriptor(material):
     properties = material.get('properties', {})
     candidates = [(key, path) for key, path in material.get('textures', {}).items()
@@ -26,4 +44,5 @@ def height_map_descriptor(material):
     return {'active': bool(supported and not disabled), 'path': path, 'amount': amount,
             'invert': properties.get(prefix + '/unifiedbitmap_Invert', False) is True,
             'rgb_amount': properties.get(prefix + '/unifiedbitmap_RGBAmount'),
+            'uv_scale': bitmap_uv_scale(material, key),
             'reason': '' if supported and not disabled else 'source_height_inactive' if disabled or amount == 0 else 'unsupported_source_amount'}
