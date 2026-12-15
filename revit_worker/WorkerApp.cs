@@ -131,10 +131,28 @@ internal sealed class WorkerImplementation : IExternalApplication
         try { requestEvent?.Dispose(); } catch (Exception ex) { Log("ExternalEvent disposal: " + ex.Message); }
         requestEvent = null;
     }
+    DateTime? retryExitAfter;
     void OnIdling(object? sender, IdlingEventArgs args)
     {
         if (enabled && !idlingSeen) { idlingSeen = true; Log("First Idling sender: " + (sender?.GetType().FullName ?? "null")); }
-        if (sender is UIApplication ui) ExecutePending(ui, false);
+        if (sender is not UIApplication ui) return;
+        if (retryExitAfter.HasValue) {
+            // Some Revit sessions return to Home despite accepting ExitRevit.
+            // Retry once, only while idle and still empty, never close user documents.
+            if (DateTime.UtcNow < retryExitAfter.Value) return;
+            retryExitAfter = null;
+            try {
+                if (document != null || ui.ActiveUIDocument != null ||
+                    ui.Application.Documents.Cast<Document>().Any()) return;
+                var exit = RevitCommandId.LookupPostableCommandId(PostableCommand.ExitRevit);
+                if (ui.CanPostCommand(exit)) {
+                    Log("Retrying ExitRevit once on empty Home after acknowledged shutdown.");
+                    ui.PostCommand(exit);
+                }
+            } catch (Exception ex) { Log("Idle exit retry skipped: " + ex.Message); }
+            return;
+        }
+        ExecutePending(ui, false);
     }
     void ExecutePending(UIApplication ui, bool externalWake)
     {
@@ -506,7 +524,9 @@ internal sealed class WorkerImplementation : IExternalApplication
         // Environment opt-in identifies this process; do not close if a human opened another document in it.
         if (ui.Application.Documents.Cast<Document>().Any(d => !d.IsLinked)) throw new InvalidOperationException("В процессе Revit открыт посторонний документ. Автоматический выход отменён.");
         if (!ui.CanPostCommand(exit)) throw new InvalidOperationException("Revit пока не может выполнить выход.");
-        ui.PostCommand(exit); Respond(true);
+        ui.PostCommand(exit);
+        retryExitAfter = DateTime.UtcNow.AddSeconds(12);
+        Respond(true);
     }
     static string SourceIdentity(string path) => Compat.Hex(Compat.Sha256(System.Text.Encoding.UTF8.GetBytes(Path.GetFullPath(path).ToUpperInvariant()))).ToLowerInvariant();
     object[] preparedDependencies = Array.Empty<object>();

@@ -135,6 +135,7 @@ with patch.object(runtime, 'WorkerProcess', TestWorker), patch.object(runtime, '
     assert not (Path(props.job_directory) / 'input').exists()
     assert not (Path(props.job_directory) / 'tmp').exists()
     assert Path(props.import_manifest_path).is_file()
+    assert not runtime.STATE.converted_usd.exists(), "Transient USD survived import"
     assert props.result_collection in scene.collection.children
     assert props.result_collection not in bpy.context.scene.collection.children
     # Changing only the matcher must reprocess the verified original snapshot,

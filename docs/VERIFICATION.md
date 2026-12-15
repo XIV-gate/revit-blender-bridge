@@ -4,6 +4,14 @@
 
 Revit 2027.2, Blender 5.3.1. A previously upgraded 59,924-element model was scanned with a writer handle sharing reads. Exported 16 selected elements. Catalog timings were 58 s initially and 22 s on reuse. The texture retest found 11 maps including wood and concrete base colors in Blender. Replacing the disposable source with another RVT at the same path produced a 49-element catalog and one prepared model matching the new source digest. Source hashes were unchanged. This measures a catalog and a subset, not a full export or a legacy format upgrade.
 
+### Full model, 2026-12-15
+
+Blender 5.3.1 and Revit 2027.2, local ZIP, all 19,218 entries of a Revit 2024 facade model selected, family mode, medium detail, curves 5, distance filtering off. Cold import finished in 265.61 s including upgrade. 12,676 placements became 104 objects with 2,946,996 triangles. After shutdown the 259,027,936 bytes included one prepared RVT (235,364,352 bytes), catalog and diagnostics. Reopening the blend verified 19 packed images and identical face and UV usage for all 14 supplied maps versus the baseline.
+
+Separately relinked 20 appearance references on a disposable upgraded model, saved under the same test name and refreshed the previous scene. The changed source invalidated reuse. A subsequent full import using this edited prepared model took 99.91 s. The two inputs differ in linked drawing content. The optimized worker produced byte-identical geometry on the edited input.
+
+To exercise another disposable source, run tools/run_blender_test.py with --workspace, --blender and --script tools/test_full_package_import.py. Set RBB_TEST_RVT inside the isolated workspace, RBB_PACKAGE_NAME and RBB_REVIT_EXE to absolute paths, and RBB_SHARED_LOCALAPPDATA to the root containing the registered loader. This opt-in test stages the versioned worker and writes a JSON report. Reopen and inspect materials separately.
+
 ## 0.6.1 Stable — 2026-12-08
 
 - Published as stable/latest v0.6.1. Anonymous updater and actual GitHub ZIP download/digest validation pass in both Blender 5.3.0 and 4.2.14. Asset SHA256 matches the tested package.

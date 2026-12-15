@@ -25,6 +25,9 @@ internal sealed class GeometryExporter : IPhotoRenderContext
     readonly List<object> prototypes = new(), occurrences = new();
     readonly Dictionary<long, object> materials = new();
     readonly Dictionary<string, long> materialSignatures = new();
+    // Valid material IDs are scoped to one read-only view export. Links are skipped.
+    // Preserve overrides and never reuse synthetic/default materials by ID.
+    readonly Dictionary<(long Id, int Rgb, double Transparency, double Smoothness), long> viewMaterials = new();
     readonly HashSet<long> exported = new();
     readonly Dictionary<long, long> childOwners = new();
     readonly Dictionary<long, HashSet<long>> ownerAncestors = new();
@@ -340,11 +343,13 @@ internal sealed class GeometryExporter : IPhotoRenderContext
     {
         materialCallbacks++;
         long sourceMaterial = node.MaterialId.Value;
+        var color = node.Color;
+        var viewKey = (sourceMaterial, (color.Red << 16) | (color.Green << 8) | color.Blue, (double)node.Transparency, (double)node.Smoothness);
+        if (sourceMaterial > 0 && viewMaterials.TryGetValue(viewKey, out material)) return;
         var m = doc.GetElement(node.MaterialId) as Material;
         var props = new SortedDictionary<string, object>(StringComparer.Ordinal);
         int assetWarningsBefore = warnings.Count;
         try { var appearance = node.GetAppearance(); if (appearance != null) ReadAsset(appearance, "", props, 0); } catch (Exception e) { unresolvedTextures = true; warnings.Add("Материал " + sourceMaterial + ": " + e.Message); }
-        var color = node.Color;
         double[] rgb = { color.Red / 255.0, color.Green / 255.0, color.Blue / 255.0 };
         // Count raw references BEFORE lookup/copy: a missing bitmap is still UV-sensitive.
         // Unreadable appearance metadata also cannot prove that a material is untextured.
@@ -352,6 +357,9 @@ internal sealed class GeometryExporter : IPhotoRenderContext
         string signature = JsonSerializer.Serialize(new { sourceMaterial, rgb, transparency = node.Transparency, smoothness = node.Smoothness, props, uv_sensitive = uvSensitive });
         if (materialSignatures.TryGetValue(signature, out material)) return;
         material = materials.Count; materialSignatures.Add(signature, material);
+        if (m != null && sourceMaterial > 0 && m.AppearanceAssetId != ElementId.InvalidElementId
+                && warnings.Count == assetWarningsBefore && props.Count > 0)
+            viewMaterials[viewKey] = material;
         var textures = new SortedDictionary<string, string>(StringComparer.Ordinal);
         foreach (var property in props) {
             if (property.Value is not string path || !TextureProperty.IsBitmap(property.Key, path)) continue;

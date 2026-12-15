@@ -307,7 +307,33 @@ def _remove_scratch(root, directory, plan):
         except FileNotFoundError: pass
 
 
-def compact_finished_job(directory, protected_paths=()):
+def _discard_snapshot(job, manifest, protected, packed):
+    """Only the current completed export can opt out of reuse. Leave unknown files alone."""
+    from .jobs import read_json
+    path = _guard(manifest)
+    revision = path.parent
+    if (path.name != 'manifest.json' or revision.parent != job / 'output'
+            or str(uuid.UUID(revision.name)) != revision.name or _protected(revision, protected)):
+        return 0
+    data = read_json(path)
+    if not data or data.get('cache_reusable') is not False:
+        return 0
+    targets = [revision / 'geometry.bin', path]
+    textures = revision / 'textures'
+    if packed and _guard(textures).is_dir():
+        import re
+        targets[:0] = [file for file in textures.iterdir()
+                       if re.fullmatch(r'[0-9a-f]{64}\.[a-zA-Z0-9]{2,6}', file.name)]
+    removed = 0
+    for target in targets:
+        if _guard(target).is_file():
+            size = target.stat().st_size
+            target.unlink()
+            removed += size
+    return removed
+
+
+def compact_finished_job(directory, protected_paths=(), *, disposable_manifest=None, packed=False):
     """Keep reusable outputs/reports; discard only finished job-owned scratch trees."""
     directory = _guard(directory)
     root = directory.parent
@@ -341,6 +367,11 @@ def compact_finished_job(directory, protected_paths=()):
             plan = _scratch_plan(root, path)
             _remove_scratch(root, path, plan)
             result['deleted_bytes'] += plan[2]
+        except (OSError, ValueError) as error:
+            result['errors'].append(str(error))
+    if disposable_manifest and _owned(root, directory, finished=True) and _marker(directory / IMPORTED_MARKER, directory.name):
+        try:
+            result['deleted_bytes'] += _discard_snapshot(directory, disposable_manifest, protected, packed)
         except (OSError, ValueError) as error:
             result['errors'].append(str(error))
     return result

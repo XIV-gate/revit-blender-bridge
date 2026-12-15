@@ -20,6 +20,29 @@ class CacheManagementTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_only_discard_explicitly_nonreusable_owned_export(self):
+        for packed, reusable, referenced in [(True, False, False), (False, False, False),
+                                             (True, True, False), (True, False, True)]:
+            job = JobSession.create(self.root)
+            directory = job.directory
+            revision = directory / 'output' / str(uuid.uuid4())
+            (revision / 'textures').mkdir(parents=True)
+            image = revision / 'textures' / ('a' * 64 + '.jpg')
+            mesh = revision / 'geometry.bin'
+            manifest = revision / 'manifest.json'
+            note = revision / 'textures' / 'user.jpg'
+            for item in (mesh, image, note):
+                item.write_bytes(b'data')
+            manifest.write_text(json.dumps({'cache_reusable': reusable}))
+            (directory / cache_management.IMPORTED_MARKER).write_text(json.dumps(cache_management.job_identity(job.session_id)))
+            job.finish()
+            result = cache_management.compact_finished_job(directory, [image] if referenced else [],
+                                                           disposable_manifest=manifest, packed=packed)
+            self.assertFalse(result['errors'])
+            self.assertEqual(mesh.exists(), reusable or referenced)
+            self.assertEqual(image.exists(), reusable or referenced or not packed)
+            self.assertTrue(note.exists())
+
     def finished(self):
         session = JobSession.create(self.root)
         (session.directory / 'data.bin').write_bytes(b'cache payload')

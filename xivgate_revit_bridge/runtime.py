@@ -624,11 +624,9 @@ def _start_conversion(manifest):
     manifest = _within_job(manifest)
     STATE.conversion_manifest = manifest
     STATE.conversion_remote_report = None
-    target = manifest.with_name('scene.usdc')
-    response = manifest.with_name('conversion.json')
-    if STATE.file_root is not None or STATE.conversion_selection_ids is not None:
-        target = manifest.with_name('r' + uuid.uuid4().hex[:16] + '.usdc')
-        response = target.with_suffix('.conversion.json')
+    # A unique target belongs to this conversion only, even for a shared snapshot.
+    target = manifest.with_name('r' + uuid.uuid4().hex + '.usdc')
+    response = target.with_suffix('.conversion.json')
     python_exe = Path(sys.prefix) / 'bin' / ('python.exe' if os.name == 'nt' else 'python3')
     if not python_exe.is_file():
         raise FileNotFoundError('Не найден встроенный Python Blender: ' + str(python_exe))
@@ -673,8 +671,26 @@ def _start_conversion(manifest):
             stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT, **kwargs)
     STATE.conversion_response = response
     STATE.converted_usd = target
+    STATE.transient_usd = target
     STATE.action = 'convert'
     _message('CONVERTING', 'Подготовка геометрии и материалов для Blender…', busy=True, progress=0.5)
+
+
+def _release_conversion():
+    # Keep snapshots and textures. A Blender cache or library may still use the USD.
+    target = getattr(STATE, 'transient_usd', None)
+    if not target or target != STATE.converted_usd:
+        return
+    STATE.transient_usd = None
+    try:
+        if _within_job(target) != target or target.is_symlink():
+            return
+        for path in bpy.utils.blend_paths(absolute=True, packed=False, local=False):
+            if Path(os.path.abspath(path)) == target:
+                return
+        target.unlink(missing_ok=True)
+    except (OSError, ValueError, RuntimeError) as error:
+        _warnings(raw_values(STATE.props.warnings) + [f'Временный USD оставлен на диске: {error}'])
 
 
 def _apply_import():
@@ -702,7 +718,8 @@ def _apply_import():
     from .core.export_cache import capture_texture_state
     props.import_dependencies_json = capture_texture_state(
         STATE.conversion_manifest, props.import_dependencies_json if STATE.delta_ids is not None else None)
-    if STATE.delta_ids is None and STATE.conversion_manifest is not None:
+    if (STATE.delta_ids is None and STATE.conversion_manifest is not None
+            and props.import_dependencies_json):
         props.import_manifest_path = str(STATE.conversion_manifest)
         props.import_snapshot_context_json = STATE.pending_snapshot_context
         snapshot_ids = STATE.snapshot_selection_override if STATE.snapshot_selection_override is not None else STATE.pending_selected_ids
@@ -725,6 +742,11 @@ def _apply_import():
     props.result_placements = result['placements']
     props.result_prototypes = result['prototypes']
     props.result_source_placements = result.get('source_placements',result['placements'])
+    STATE.disposable_manifest = (STATE.conversion_manifest if not props.import_dependencies_json
+                                 and STATE.file_root is None else None)
+    STATE.packed_export = bool(STATE.pending_options.get('pack_images') and not result['missing_images']
+                               and result.get('packed_images', 0) > 0)
+    _release_conversion()
     STATE.action = None
     STATE.converter = None
     STATE.force_refresh = False
@@ -797,11 +819,17 @@ def tick():
                 cleanup_summary = STATE.cleanup_summary
                 cleanup_job = STATE.session.directory
                 protected_input = getattr(STATE, 'cleanup_protected_input', [])
+                discard = getattr(STATE, 'disposable_manifest', None)
+                packed = getattr(STATE, 'packed_export', False)
+                STATE.disposable_manifest = None
                 STATE.action = None
                 STATE.stop()
                 if cleanup_root is not None:
                     from .core.cache_management import compact_finished_job
-                    result = compact_finished_job(cleanup_job, protected_paths=protected_input + [Path(os.path.abspath(value)) for value in bpy.utils.blend_paths(absolute=True, packed=False, local=False)])
+                    references = [Path(os.path.abspath(value)) for value in
+                                  bpy.utils.blend_paths(absolute=True, packed=False, local=False)]
+                    result = compact_finished_job(cleanup_job, protected_paths=protected_input + references,
+                                                  disposable_manifest=discard, packed=packed)
                     if not result.get('eligible'):
                         result['errors'].append('Не подтверждены маркеры завершённого импорта; временные файлы оставлены.')
                     if result['errors']:
@@ -848,7 +876,7 @@ def tick():
                     try:
                         record_export(STATE.cache_index, STATE.cache_signature, _within_job(response['manifest_path']))
                     except (CacheError, OSError) as error:
-                        _warnings(raw_values(STATE.props.warnings) + ['Кэш не сохранён: ' + str(error)])
+                        _warnings(raw_values(STATE.props.warnings) + ['Для следующей выгрузки потребуется Revit. ' + str(error)])
                 _start_conversion(response['manifest_path'])
                 return 0.25
         loader_error = _within_job(STATE.session.directory / 'loader_error.txt')
